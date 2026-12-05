@@ -1,6 +1,6 @@
 # Liquid accuracy and performance audit — 2026-12-05
 
-Status: **integrated & verified on `nightly`** (4-module swarm integration: CI/build, physics core, continuum performance, GPU/optics/UI). Remaining open limitation: local Docker Desktop Linux daemon was unreachable during this session, so Linux GCC / ASan+UBSan builds rely on GitHub Actions CI rather than a local container run.
+Status: **integrated & verified on `nightly`** (4-module swarm integration: CI/build, physics core, continuum performance, GPU/optics/UI) across native Windows (`win-clang-release` / `win-clang-debug` + RTX 4070 Ti) and local Linux Docker (`ubuntu:24.04` container: Clang ASan+UBSan, GCC 13.3 Release, Clang 18.1 Release `-Werror`, and Clang 18.1 ThreadSanitizer across 20 threads).
 
 ## Integrated audit & verification — 2026-12-05
 
@@ -26,7 +26,11 @@ Target hardware: Intel Core i9-10900K (20 threads) + NVIDIA GeForce RTX 4070 Ti 
    - `cppcheck` (`include src/engine src/app tests`, 19 files): **exit 0**.
    - `clang-format --dry-run --Werror` (all `.hpp`/`.cpp` under `include`, `src`, `tests`): **exit 0**.
    - `build/pixel_sim.exe` synced with `build/win-clang-release/pixel_sim.exe` (SHA256 `5F192828CFE0EB5813CD130999EF975BC63BC175D2BC3DC7A270498FB03A2ACD`).
-   - Docker Desktop Linux daemon (`npipe:////./pipe/dockerDesktopLinuxEngine`) was unreachable on host during this session, so `linux-asan-ubsan` and `linux-gcc-release` were not executed locally.
+   - **Linux Docker (`ubuntu:24.04`, mounted `/src:ro`, `-j 20`, `-DELEMENTA_WARNINGS_AS_ERRORS=ON`)**:
+     - `linux-asan-ubsan` (Clang 18.1.3 + SDL3 GUI, `ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1:halt_on_error=1`, `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`): `ctest --preset linux-asan-ubsan --output-on-failure` **11/11 passed** in **132.45 s** (`extended` excluded, 0 ASan/UBSan/leak errors); smoke tests `--benchmark 15` (**195.732 ms/tick**) and `--width 128 --height 72 --preset explosives --dump-ppm 10` (27,662 B); standalone `./build/linux-asan-ubsan/continuum_tests --normal-resolution` passed all 6 presets at 480×270 in **62.730 s** (`unconverged=0`, max liquid fill **1.00003**, max divergence **1.43674e-6**, 0 leaks/UB).
+     - `linux-gcc-release` (GCC 13.3.0 + SDL3 GUI): `ctest --preset linux-gcc-release` **12/12 passed** in **49.07 s** (`ContinuumNormalResolution` **27.50 s**, `pixel_sim_tests` **38/38** including Linux `/dev/full` check), `--benchmark 20` (**87.4002 ms/tick**), `--width 160 --height 90 --preset hydro --dump-ppm 10` (43,214 B), and `cmake --install` verified.
+     - `linux-clang-release` (Clang 18.1.3 + SDL3 GUI): `ctest --preset linux-clang-release` **12/12 passed** in **50.41 s** (`ContinuumNormalResolution` **27.69 s**), `--benchmark 20` (**84.8991 ms/tick**), `--dump-ppm 10` (43,214 B).
+     - Linux ThreadSanitizer (Clang 18.1.3, `-fsanitize=thread -g -O1 -fno-pie -no-pie` in Docker WSL2 where default seccomp blocks `personality(ADDR_NO_RANDOMIZE)`): `pixel_sim_tests` **38/38 passed** in **2m46.171s**, `continuum_tests` passed in **5.468s**, `--accuracy-audit` (`0.00119398` / `0.00768214`) and `--rotation-audit` (W=64 `0.00902158`, W=128 `0.00472396`) passed, and `--normal-resolution` passed all 6 presets at 480×270 across 20 threads in **4m25.856s** (`62m17.289s` user CPU time, 0 data races).
 
 ## Compact pressure islands ? 2026-11-14
 

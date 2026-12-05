@@ -45,6 +45,12 @@ Dettaglio medio per stadio (CPU, 60 tick a 480×270, 20 thread):
 
 Dati JSON completi: `build/perf-cpu-vs-swarm.json`, `build/perf-gpu-vs-swarm.json`, `build/perf-cpu-vs-preperf.json`. `build/pixel_sim.exe` è sincronizzato con `build/win-clang-release/pixel_sim.exe` (SHA256 `5F192828CFE0EB5813CD130999EF975BC63BC175D2BC3DC7A270498FB03A2ACD`).
 
+Verifica Linux in container Docker (`ubuntu:24.04`, sorgenti montati `/src:ro`, 20 thread, `-DELEMENTA_WARNINGS_AS_ERRORS=ON`):
+- `linux-gcc-release` (GCC 13.3.0): **12/12 CTest superati** in **49,07 s** (`ContinuumNormalResolution` **27,50 s**); `--benchmark 20` **87,4002 ms/tick** (`11,44 tick/s`); `cmake --install` verificato.
+- `linux-clang-release` (Clang 18.1.3): **12/12 CTest superati** in **50,41 s** (`ContinuumNormalResolution` **27,69 s**); `--benchmark 20` **84,8991 ms/tick** (`11,78 tick/s`).
+- `linux-asan-ubsan` (Clang 18.1.3 ASan+UBSan, `detect_leaks=1:strict_string_checks=1:halt_on_error=1`): **11/11 CTest superati** in **132,45 s** (`extended` escluso), `--benchmark 15` **195,732 ms/tick**, e `continuum_tests --normal-resolution` standalone superato su tutti e 6 i preset 480×270 in **62,730 s** (`unconverged=0`, max fill `1,00003`, 0 leak/UB).
+- ThreadSanitizer (Clang 18.1.3 `-fsanitize=thread -g -O1 -fno-pie -no-pie`, 20 thread): `pixel_sim_tests` **38/38** in **2m46,171s**, `continuum_tests` (**5,468s**), `--accuracy-audit`, `--rotation-audit` e `--normal-resolution` (**4m25,856s**, `62m17,289s` CPU utente) superati con **0 data race**.
+
 ## Aggiornamento del 14 novembre: pressione in memoria contigua
 
 Il risolutore delle regioni di liquido disconnesse usa buffer locali contigui e
