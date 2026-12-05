@@ -33,6 +33,7 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Align nightly branch and trigger nightly workflow
