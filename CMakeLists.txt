@@ -209,6 +209,7 @@ if(ELEMENTA_BUILD_TESTS)
     add_test(NAME CliRejectConflictingModes COMMAND pixel_sim --benchmark 1 --dump-ppm 0 unused.ppm)
     add_test(NAME CliRejectInvalidWidth COMMAND pixel_sim --width invalid)
     set_tests_properties(CliRejectConflictingModes CliRejectInvalidWidth PROPERTIES WILL_FAIL TRUE)
+    add_test(NAME AppSelfTests COMMAND pixel_sim --test-app)
 endif()
 
 install(TARGETS pixel_sim RUNTIME DESTINATION bin)

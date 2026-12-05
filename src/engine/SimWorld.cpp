@@ -91,12 +91,12 @@ void SimWorld::clear(MaterialId fill) {
         m_vy[i] = 0.0f;
         m_fx[i] = 0.0f;
         m_fy[i] = 0.0f;
-        m_life[i] = (fill == MaterialId::Fire)     ? 28.0f
-                    : (fill == MaterialId::Spark)  ? 14.0f
-                    : (fill == MaterialId::Plasma) ? 45.0f
-                    : (fill == MaterialId::Acid)   ? 100.0f
+        m_life[i] = (fill == MaterialId::Fire)                                 ? 28.0f
+                    : (fill == MaterialId::Spark)                              ? 14.0f
+                    : (fill == MaterialId::Plasma)                             ? 45.0f
+                    : (fill == MaterialId::Acid)                               ? 100.0f
                     : (fill == MaterialId::Smoke || fill == MaterialId::Steam) ? 350.0f
-                                                   : 0.0f;
+                                                                               : 0.0f;
         m_charge[i] = (fill == MaterialId::Spark || fill == MaterialId::Plasma) ? 1.0f : 0.0f;
         m_colorSeed[i] = static_cast<uint8_t>(nextRand() & 0xFFu);
         m_movedTick[i] = 0;
@@ -117,7 +117,8 @@ void SimWorld::clear(MaterialId fill) {
     m_stats.maxTempK = m_ambientTempK;
     if (m_continuum) {
         m_continuum->clear();
-        for (int i = 0; i < m_count; ++i) resetContinuumCell(i, fill);
+        for (int i = 0; i < m_count; ++i)
+            resetContinuumCell(i, fill);
         std::fill(m_contU.begin(), m_contU.end(), 0.0f);
         std::fill(m_contV.begin(), m_contV.end(), 0.0f);
     }
@@ -197,7 +198,8 @@ void SimWorld::convertCell(int idx, MaterialId newMat, bool keepTemp) noexcept {
                 quantity = std::min(quantity, std::max(0.0f, 1.0f - fill));
             }
             m_continuum->convertAmount(oldMat, newMat, idx % m_width, idx / m_width, quantity);
-        } else resetContinuumCell(idx, newMat);
+        } else
+            resetContinuumCell(idx, newMat);
     }
     const auto &props = getMaterial(newMat);
     m_mat[idx] = toIdx(newMat);
@@ -545,17 +547,23 @@ void SimWorld::detonate(int cx, int cy, int radius, float blastStrength, float p
                 if (existing == MaterialId::Air || existing == MaterialId::Smoke || existing == MaterialId::Gunpowder ||
                     existing == MaterialId::Nitro || existing == MaterialId::Methane) {
                     const auto product = (nextRand() % 4u == 0u) ? MaterialId::Spark : MaterialId::Fire;
-                    if (m_continuum) convertCell(i, product, true);
-                    else setCell(x, y, product, false);
+                    if (m_continuum)
+                        convertCell(i, product, true);
+                    else
+                        setCell(x, y, product, false);
                     m_tempK[i] = std::max(m_tempK[i], kAmbientTempK + (peakTempK - kAmbientTempK) * trans);
                 } else if (existing == MaterialId::Wood || existing == MaterialId::Plant ||
                            existing == MaterialId::Glass || existing == MaterialId::Ice) {
-                    if (m_continuum) convertCell(i, MaterialId::Fire, true);
-                    else setCell(x, y, MaterialId::Fire, false);
+                    if (m_continuum)
+                        convertCell(i, MaterialId::Fire, true);
+                    else
+                        setCell(x, y, MaterialId::Fire, false);
                     m_tempK[i] = std::max(m_tempK[i], kAmbientTempK + (peakTempK * 0.85f - kAmbientTempK) * trans);
                 } else if (existing == MaterialId::Stone && falloff * trans > 0.72f) {
-                    if (m_continuum) convertCell(i, MaterialId::Sand, true);
-                    else setCell(x, y, MaterialId::Sand, false);
+                    if (m_continuum)
+                        convertCell(i, MaterialId::Sand, true);
+                    else
+                        setCell(x, y, MaterialId::Sand, false);
                     m_tempK[i] = std::max(m_tempK[i], kAmbientTempK + (peakTempK * 0.75f - kAmbientTempK) * trans);
                 }
             }

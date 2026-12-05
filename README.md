@@ -30,8 +30,8 @@ Ogni pixel `(x, y)` partecipa a tutti i passaggi di simulazione ad ogni step:
 5. **Trasporto Radiativo della Luce e Rendering (`src/engine/ThermoElectric.cpp`, `src/engine/Renderer.cpp`, `src/app/GlShaderPipeline.cpp`)**:
    - Diffusione RGB per-pixel modulata dalla trasmittanza di ciascun materiale e radiazione di corpo nero in funzione della temperatura `T` (Kelvin).
    - Texture procedurali per tutti i 28 materiali con sfondo atmosferico, normali 2.5D e proprietà ottiche condivise (`include/sim/MaterialOptics.hpp`).
-   - In modalità `1 Fisico`, pipeline shader multi-pass **OpenGL 3.3 Core** (ombre 2D direzionali/locali, rifrazione di Snell, assorbimento Beer-Lambert, caustiche, heat-haze, bloom HDR e tone mapping ACES Filmic) con fallback automatico su renderer CPU (`Renderer.cpp`).
-   - 5 modalità di visualizzazione in tempo reale: `1 Fisico`, `2 Termico (Inferno)`, `3 Pressione`, `4 Velocità`, `5 Luce/Carica`.
+   - In modalità `1 Fisico`, pipeline shader multi-pass **OpenGL 3.3 Core** (ombre 2D direzionali/locali, rifrazione di Snell con riflessione interna totale TIR, Fresnel di Schlick, assorbimento spettrale Beer-Lambert, emissione di corpo nero Planck/Wien `blackbodyHDR`, caustiche, heat-haze, bloom HDR e tone mapping ACES Filmic, con parità tra liquidi continui e particelle legacy) con fallback automatico su renderer CPU (`Renderer.cpp`).
+   - 5 modalità di visualizzazione in tempo reale: `1 Fisico`, `2 Termico (Inferno)`, `3 Pressione`, `4 Velocità`, `5 Luce/Carica`, con sonda pixel e telemetria in unità SI (`K`/`°C`, `kg/m³`, `px/tick`, `V`, breakdown specie continue, thread attivi, stato GPU e convergenza/divergenza pressione).
 
 ## Materiali & Strumenti
 
@@ -62,7 +62,7 @@ il rendering OpenGL; la simulazione fisica usa la CPU con più thread.
 - **Click sinistro / trascinamento**: applica strumento o materiale selezionato
 - **Click destro / trascinamento**: cancella ad aria (Gomma)
 - **`Shift + Drag` (sinistro o destro)**: traccia una linea retta con anteprima geometrica (`Esc` annulla)
-- **Click centrale o `Alt + Click` sinistro**: pipetta (campiona materiale sotto il cursore)
+- **Click centrale o `Alt + Click` sinistro**: pipetta (campiona materiale sotto il cursore, incluse miscele continue selezionando la specie fluida dominante)
 - **Rotella mouse o `[` / `]`**: dimensione pennello (`0..35 px`)
 - **`Spazio`**: Pausa / Riprendi | **`N`**: Passo +1 tick (pausa) | **`C`**: Pulisci | **`R`**: Reset preset
 - **`S`**: Esporta snapshot PPM (`snapshot_tick_<tick>.ppm`)
@@ -120,7 +120,10 @@ sei preset a 480×270 per 60 tick e controlla il riempimento dei liquidi.
 
 ```powershell
 ctest --preset win-clang-release
+ctest --preset win-clang-debug
 ```
+
+La suite Release esegue tutti i **12/12** test CTest (inclusi `PixelPhysicsUnitTests`, `ContinuumTransportTests`, `ContinuumSurfaceAccuracy`, `ContinuumRotationAccuracy`, `ContinuumNormalResolution`, i test CLI e `AppSelfTests`). I preset non ottimizzati/sanitizer (`win-clang-debug`, `win-msvc-debug`, `linux-asan-ubsan`) escludono automaticamente l'etichetta `extended` (`ContinuumNormalResolution`) per evitare timeout da 180s, eseguendo **11/11** test rapidi.
 
 Per il controllo prolungato dei sei preset (600 passi ciascuno a 480×270):
 
@@ -145,22 +148,28 @@ verifica sono in [DEBUG_AUDIT_REPORT.md](DEBUG_AUDIT_REPORT.md).
 .\build\win-clang-release\pixel_sim.exe
 
 # Opzioni CLI (benchmark headless o snapshot PPM, disponibili su tutte le piattaforme)
-.\build\win-clang-release\pixel_sim.exe --benchmark 150
+.\build\win-clang-release\pixel_sim.exe --benchmark 150 --threads 0
 .\build\win-clang-release\pixel_sim.exe --width 640 --height 360 --preset volcano
 .\build\win-clang-release\pixel_sim.exe --preset lab --view thermal --dump-ppm 100 snapshot.ppm
+
+# Auto-test headless UI/ottica/strumenti e validazioni GPU OpenGL 3.3
+.\build\win-clang-release\pixel_sim.exe --test-app
+.\build\win-clang-release\pixel_sim.exe --test-gpu-momentum
+.\build\win-clang-release\pixel_sim.exe --test-gpu-world
+.\build\win-clang-release\pixel_sim.exe --test-gpu-pipeline
 
 # Esporta la vista fisica GPU (richiede una sessione grafica OpenGL)
 .\build\win-clang-release\pixel_sim.exe --preset hydro --dump-gpu-ppm 60 hydro-gpu.ppm
 ```
 
-Avviare la build nella cartella del preset scelto: altre copie di `pixel_sim.exe`
+`--threads N` imposta il numero di thread del pool (`0` = tutti i thread hardware disponibili, ad es. 20 su Core i9-10900K). Avviare la build nella cartella del preset scelto: altre copie di `pixel_sim.exe`
 in `build/` possono appartenere a compilazioni precedenti. Le esportazioni
 `--dump-ppm` usano il renderer CPU, mentre `--dump-gpu-ppm` cattura la pipeline
 GPU della GUI e può quindi mostrare illuminazione ed effetti diversi.
 
 La copia locale `build/pixel_sim.exe` è stata sincronizzata con la Release
-verificata; il precedente eseguibile è conservato come
-`build/pixel_sim.exe.pre-continuum.bak`. Risultati e limiti del modello sono
+verificata (`win-clang-release`, SHA256 `5F192828CFE0EB5813CD130999EF975BC63BC175D2BC3DC7A270498FB03A2ACD`); gli eseguibili precedenti sono conservati in
+`build/pixel_sim.exe.before-swarm.bak` e `build/pixel_sim.exe.pre-continuum.bak`. Risultati e limiti del modello sono
 riportati in [CONTINUUM_PLAN.md](CONTINUUM_PLAN.md).
 
 ## Prestazioni
@@ -177,8 +186,8 @@ Lo script di confronto accetta `-GpuFluid` e `-BaselineGpuFluid` per scegliere
 separatamente i due percorsi, anche usando lo stesso eseguibile.
 
 La Release usa l'ottimizzazione tra unità di compilazione quando supportata
-(`ELEMENTA_ENABLE_IPO=ON`). Con Clang/GCC è possibile ottimizzare anche per
-il processore della macchina locale:
+(`ELEMENTA_ENABLE_IPO=ON`). Con `ELEMENTA_NATIVE_CPU=ON` è possibile ottimizzare anche per
+il processore della macchina locale (`-march=native` su Clang/GCC, `/arch:AVX2` su MSVC x86/x64 Release):
 
 ```powershell
 cmake --preset win-clang-release -DELEMENTA_NATIVE_CPU=ON

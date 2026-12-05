@@ -48,7 +48,10 @@ void testElectricalThreadConsistency() {
             }
         }
     }
-    for (int t = 0; t < 5; ++t) { serial.step(); parallel.step(); }
+    for (int t = 0; t < 5; ++t) {
+        serial.step();
+        parallel.step();
+    }
     for (int y = 0; y < 32; ++y) {
         for (int x = 0; x < 32; ++x) {
             const auto a = serial.inspect(x, y), b = parallel.inspect(x, y);
@@ -63,8 +66,7 @@ void testRejectNonFiniteInputs() {
     world.setCell(12, 12, sim::MaterialId::Water);
     const float initialTemp = world.inspect(12, 12).tempK;
     world.setCellVelocity(12, 12, 0.5f, -0.5f);
-    for (float invalid : {std::numeric_limits<float>::quiet_NaN(),
-                          std::numeric_limits<float>::infinity(),
+    for (float invalid : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
                           -std::numeric_limits<float>::infinity()}) {
         world.setCellTemp(12, 12, invalid);
         world.setAmbientTempK(invalid);
@@ -86,7 +88,8 @@ void testContinuousFluidRendering() {
     const uint32_t airColor = baseline.framebuffer()[16 * 32 + 17];
     for (const auto &material : sim::getAllMaterials()) {
         if (material.id == sim::MaterialId::Air ||
-            (material.phase != sim::PhaseState::Liquid && material.phase != sim::PhaseState::EmptyGas)) continue;
+            (material.phase != sim::PhaseState::Liquid && material.phase != sim::PhaseState::EmptyGas))
+            continue;
         sim::SimWorld world(32, 32, 1);
         world.setCell(16, 16, material.id);
         world.render(sim::ViewMode::Physical);
@@ -381,14 +384,16 @@ void testSmokeLifecycleAndBuoyancy() {
     // A fast smoke cloud cannot tunnel through a sealed one-cell wall.
     sim::SimWorld sealed(48, 48, 2);
     sealed.setGravityMode(sim::GravityMode::ZeroG);
-    for (int y = 0; y < 48; ++y) sealed.setCell(24, y, sim::MaterialId::Bedrock);
+    for (int y = 0; y < 48; ++y)
+        sealed.setCell(24, y, sim::MaterialId::Bedrock);
     for (int y = 18; y <= 25; ++y) {
         for (int x = 18; x <= 22; ++x) {
             sealed.setCell(x, y, sim::MaterialId::Smoke);
             sealed.setCellVelocity(x, y, 3.5f, 0.0f);
         }
     }
-    for (int t = 0; t < 100; ++t) sealed.step();
+    for (int t = 0; t < 100; ++t)
+        sealed.step();
     CHECK(sealed.countMaterial(sim::MaterialId::Smoke) == 40);
     for (int y = 0; y < 48; ++y)
         for (int x = 25; x < 48; ++x)
@@ -398,7 +403,8 @@ void testSmokeLifecycleAndBuoyancy() {
     filled.clear(sim::MaterialId::Smoke);
     filled.step();
     CHECK(filled.countMaterial(sim::MaterialId::Smoke) > 400);
-    for (int t = 0; t < 360; ++t) filled.step();
+    for (int t = 0; t < 360; ++t)
+        filled.step();
     CHECK(filled.countMaterial(sim::MaterialId::Smoke) == 0);
 
     for (auto mode : {sim::GravityMode::Earth, sim::GravityMode::Inverted, sim::GravityMode::RadialCenter}) {
@@ -409,19 +415,28 @@ void testSmokeLifecycleAndBuoyancy() {
         }
         hot.setCellTemp(24, 12, 500.0f);
         cold.setCellTemp(24, 12, sim::kAmbientTempK);
-        for (int t = 0; t < 5; ++t) { hot.step(); cold.step(); }
+        for (int t = 0; t < 5; ++t) {
+            hot.step();
+            cold.step();
+        }
         auto meanY = [](const sim::SimWorld &world) {
-            float sum = 0.0f; int count = 0;
+            float sum = 0.0f;
+            int count = 0;
             for (int y = 0; y < 48; ++y)
                 for (int x = 0; x < 48; ++x)
-                    if (world.inspect(x, y).material == sim::MaterialId::Smoke) { sum += y; ++count; }
+                    if (world.inspect(x, y).material == sim::MaterialId::Smoke) {
+                        sum += y;
+                        ++count;
+                    }
             CHECK(count == 1);
             return sum / static_cast<float>(count);
         };
         const float hotY = meanY(hot), coldY = meanY(cold);
         CHECK(std::abs(coldY - 12.0f) <= 1.0f);
-        if (mode == sim::GravityMode::Inverted) CHECK(hotY > coldY + 1.0f);
-        else CHECK(hotY < coldY - 1.0f);
+        if (mode == sim::GravityMode::Inverted)
+            CHECK(hotY > coldY + 1.0f);
+        else
+            CHECK(hotY < coldY - 1.0f);
     }
 }
 
@@ -432,7 +447,8 @@ void testLiquidConservationAndInvertedSettling() {
         for (int y = 18; y <= 25; ++y)
             for (int x = 17; x <= 30; ++x)
                 world.setCell(x, y, y < 22 ? sim::MaterialId::Water : sim::MaterialId::Oil);
-        for (int t = 0; t < 200; ++t) world.step();
+        for (int t = 0; t < 200; ++t)
+            world.step();
         CHECK(world.countMaterial(sim::MaterialId::Water) == 56);
         CHECK(world.countMaterial(sim::MaterialId::Oil) == 56);
         float waterY = 0.0f, oilY = 0.0f;
@@ -444,8 +460,10 @@ void testLiquidConservationAndInvertedSettling() {
                 if (px.material == sim::MaterialId::Oil) oilY += y;
             }
         }
-        if (mode == sim::GravityMode::Earth) CHECK(waterY > oilY);
-        else CHECK(waterY < oilY);
+        if (mode == sim::GravityMode::Earth)
+            CHECK(waterY > oilY);
+        else
+            CHECK(waterY < oilY);
     }
 }
 

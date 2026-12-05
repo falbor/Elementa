@@ -1,8 +1,49 @@
-# Ottimizzazione del simulatore — 12 novembre 2026
+# Ottimizzazione del simulatore — 5 dicembre 2026
 
-Misure su Intel Core i9-10900K, griglia **480×270**, modello continuo
-predefinito. Ogni prova esegue simulazione e rendering CPU headless;
-il valore in tick/s non rappresenta gli FPS della GUI OpenGL.
+Misure su **Intel Core i9-10900K** (10 core / 20 thread hardware attivi, Clang 23.1.1 `win-clang-release` con `ELEMENTA_NATIVE_CPU=ON` e `ELEMENTA_WARNINGS_AS_ERRORS=ON`) + **NVIDIA GeForce RTX 4070 Ti** (driver OpenGL 3.3.0 NVIDIA 621.47), griglia **480×270** (129.600 pixel). Ogni prova CPU esegue simulazione e rendering CPU headless; le prove `-GpuFluid` accelerano l'avvezione e viscosità dei fluidi continui su GPU via contesto OpenGL nascosto (pressione e trasporto restano su CPU); il valore in tick/s non rappresenta gli FPS della GUI OpenGL.
+
+## Aggiornamento del 5 dicembre 2026: parallelismo a 20 thread, cache visuale O(1), bitmask specie attive e zero allocazioni per tick
+
+Principali ottimizzazioni integrate su `nightly`:
+- **ThreadPool fino a 64 thread (20 attivi su i9-10900K)**: rimosso il limite precedente a 8 thread (`ThreadPool.hpp`), sostituito `std::function` con wrapper senza allocazioni, allineamento cache-line 64B, barriera ibrida spin-then-sleep e chunking dinamico 4x (con soglia `count >= 16` per le isole di pressione).
+- **Zero allocazioni per tick e strutture dati contigue**: eliminati buffer temporanei in `SimWorld.cpp`, `ThermoElectric.cpp` (`m_rowFlags`, LUT statica `getLightTransDiagLUT()` al posto di `5*W*H` `std::sqrt`), `ContinuumWorld.cpp`, `ContinuumPressure.cpp` (buffer persistenti + `CompactRow` contiguo `0..S-1` e `cgChunks=32` paralleli), `ContinuumTransport.cpp` (buffer circolare `pending` persistente, fast-path zero-excess) e `Renderer.cpp` (`thread_local` framebuffer).
+- **Bitmask specie attive (`m_activeMask` 28-bit) e `fluidVisualAt` O(1)**: `ContinuumTransport` mantiene maschere delle specie presenti ed età attive e calcola in parallelo la cache RGBA premoltiplicata Beer-Lambert `m_visual` (aggiornata in parallelo a fine `stepContinuum()` e puntualmente su `setState`/`clearCell`/`swapCells`/`convertAmount`/`age`), rendendo O(1) il lookup di `Renderer.cpp` e dell'upload GPU.
+- **Parallelizzazione e percorsi rapidi**: parallelizzati `ContinuumInterface::reconstructSurface` (gather 3×3 race-free), `ContinuumMomentum`, `ContinuumPressure` setup/divergence/velocity-update, `ContinuumTransport` (`synchronizeTemperature`, `age`, `separateLiquids` checkerboard 4-passi, `diffuseGases` gather 4-vicini, `advect`, `advectLiquids`), `ContinuumWorld`, `computeStats`, `computeTotalThermalEnergy`, `ThermoElectric` e `Reactions` (bitmask per-riga `m_rowSpeciesMask` e skip rapido `Air`).
+
+Mediane di tre esecuzioni alternate (`scripts/benchmark-performance.ps1`, 60 tick a 480×270, 20 thread):
+
+### Confronto CPU vs baseline pre-swarm (`build/pixel_sim.exe.before-swarm.bak`)
+
+| Preset | Prima (ms/tick) | Dopo (ms/tick) | Accelerazione |
+|---|---:|---:|---:|
+| Idrodinamica (`hydro`) | 66,1359 | 30,1237 | **2,20×** |
+| Laboratorio (`lab`) | 74,4156 | 35,8537 | **2,08×** |
+| Zero-G (`zerog`) | 77,1548 | 36,0296 | **2,14×** |
+
+### Confronto `-GpuFluid` vs baseline pre-swarm (`build/pixel_sim.exe.before-swarm.bak -GpuFluid`)
+
+| Preset | Prima `-GpuFluid` (ms/tick) | Dopo `-GpuFluid` (ms/tick) | Accelerazione |
+|---|---:|---:|---:|
+| Idrodinamica (`hydro`) | 63,5054 | 30,2271 | **2,10×** |
+| Laboratorio (`lab`) | 72,4237 | 36,9773 | **1,96×** |
+| Zero-G (`zerog`) | 73,0042 | 34,6155 | **2,11×** |
+
+### Confronto CPU vs baseline pre-ottimizzazione (`build/pixel_sim.exe.before-performance.bak`)
+
+| Preset | Pre-perf (ms/tick) | Attuale (ms/tick) | Accelerazione |
+|---|---:|---:|---:|
+| Idrodinamica (`hydro`) | 164,96 | 29,8904 | **5,52×** |
+| Laboratorio (`lab`) | 161,891 | 36,7159 | **4,41×** |
+| Zero-G (`zerog`) | 146,932 | 35,7877 | **4,11×** |
+
+Dettaglio medio per stadio (CPU, 60 tick a 480×270, 20 thread):
+- `hydro`: **30,17 ms/tick** (`33,14 tick/s`) — Fluido `25,46 ms` (Momento `2,08 ms`, Pressione `10,13 ms`, Trasporto `11,30 ms`, Vista `0,26 ms`) | TermoElettr `0,40 ms` | Reazioni `1,16 ms` | Particelle `0,36 ms` | Luce `0,90 ms`
+- `lab`: **36,55 ms/tick** (`27,36 tick/s`) — Fluido `28,41 ms` (Momento `2,74 ms`, Pressione `11,93 ms`, Trasporto `11,46 ms`, Vista `0,58 ms`) | TermoElettr `1,68 ms` | Reazioni `1,85 ms` | Particelle `1,78 ms` | Luce `0,91 ms`
+- `zerog`: **36,03 ms/tick** (`27,75 tick/s`) — Fluido `27,87 ms` (Momento `2,08 ms`, Pressione `12,61 ms`, Trasporto `10,96 ms`, Vista `0,35 ms`) | TermoElettr `1,67 ms` | Reazioni `1,46 ms` | Particelle `2,26 ms` | Luce `0,90 ms`
+- Legacy (`--legacy-particles`): `volcano` **9,06 ms/tick** (`110,33 tick/s`), `lab` **9,05 ms/tick** (`110,48 tick/s`).
+- Microbenchmark `--test-gpu-momentum` (RTX 4070 Ti): 64×48 max error `5,84126e-06` (CPU `0,1569 ms`, GPU `0,2455 ms`); 480×270 max error `1,39028e-05` (CPU `1,9049 ms`, GPU `1,5679 ms`, inclusi upload/readback sincronizzati).
+
+Dati JSON completi: `build/perf-cpu-vs-swarm.json`, `build/perf-gpu-vs-swarm.json`, `build/perf-cpu-vs-preperf.json`. `build/pixel_sim.exe` è sincronizzato con `build/win-clang-release/pixel_sim.exe` (SHA256 `5F192828CFE0EB5813CD130999EF975BC63BC175D2BC3DC7A270498FB03A2ACD`).
 
 ## Aggiornamento del 14 novembre: pressione in memoria contigua
 

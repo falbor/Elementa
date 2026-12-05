@@ -1,7 +1,32 @@
-# Liquid accuracy and performance audit — 2026-11-12
+# Liquid accuracy and performance audit — 2026-12-05
 
-Status: **open**. The preceding performance work did not establish physical
-accuracy or interactive performance for all liquid scenes.
+Status: **integrated & verified on `nightly`** (4-module swarm integration: CI/build, physics core, continuum performance, GPU/optics/UI). Remaining open limitation: local Docker Desktop Linux daemon was unreachable during this session, so Linux GCC / ASan+UBSan builds rely on GitHub Actions CI rather than a local container run.
+
+## Integrated audit & verification — 2026-12-05
+
+Target hardware: Intel Core i9-10900K (20 threads) + NVIDIA GeForce RTX 4070 Ti (OpenGL 3.3.0 NVIDIA 621.47), Clang 23.1.1 (`-DELEMENTA_WARNINGS_AS_ERRORS=ON`, native `-DELEMENTA_NATIVE_CPU=ON` and portable `OFF` verified).
+
+1. **CI & Build Fixes**:
+   - Diagnosed CI failures: (a) scheduled `nightly.yml` from `main` checked out `nightly` SDL3 code without installing X11/Wayland/Mesa dev headers (resolved on `nightly` and unblocked once PR #6 merges); (b) `win-msvc-debug` and `linux-asan-ubsan` hit the 180s CTest timeout on `ContinuumNormalResolution` (`extended` label) — excluded `extended` in `CMakePresets.json` for `win-clang-debug`, `win-msvc-debug`, and `linux-asan-ubsan` while keeping all 12 tests active on Release presets.
+   - `CMakeLists.txt`: installs `continuum_tests`, adds `/arch:AVX2` for MSVC Release x86/x64 when `ELEMENTA_NATIVE_CPU=ON`, and registers headless `AppSelfTests` (`pixel_sim --test-app`).
+   - `.github/workflows/{ci,nightly,stable,code-quality}.yml`: bumped to `actions/checkout@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8` (Node 24), added `build-macos` to `nightly.yml`, expanded `cppcheck` to `include src/engine src/app tests`.
+2. **Physics Core & 20-Thread Parallelism**:
+   - `ThreadPool.hpp`: raised cap from 8 to 64 threads (20 active on i9-10900K), zero-alloc callable wrapper, 64B cache-line alignment, hybrid spin-then-sleep barrier, 4x dynamic chunking.
+   - `ThermoElectric.cpp` & `Reactions.cpp`: radiative cooling floor `std::max(750.0f, ambT)`, static `getLightTransDiagLUT()`, single-aging Continuum Steam fix, `Glass -> MoltenGlass` 350 K hysteresis, Continuum `Lava+Water` same-cell quenching, dilute reaction thermal scaling, unbiased neighbor scans, parallel per-row species mask `m_rowSpeciesMask`, zero per-tick allocations in `SimWorld.cpp` / `ThermoElectric.cpp`, and 6 new `test_physics.cpp` regressions (`38/38` passed).
+3. **Continuum Accuracy & Performance**:
+   - Removed leftover `transport-profile` stdout/stderr logging.
+   - Eliminated per-tick heap allocations across `ContinuumPressure` (persistent `CompactRow` `0..S-1`, parallel `cgChunks=32`), `ContinuumTransport` (28-bit `m_activeMask` / `m_hasAgeMask`, persistent ring buffer `pending`, O(1) parallel-cached Beer-Lambert `m_visual` RGBA buffer), `ContinuumWorld`, `ContinuumInterface`, `ContinuumMomentum`, and `Renderer` (`thread_local` framebuffer, integer LUTs).
+   - Accuracy gates after integration: `--accuracy-audit` final head diffs **0.0338058** and **0.0180661** cells (< 0.1), mass drift `-2.16588e-5` / `-3.48911e-5`; `--rotation-audit` W=64 L1 **0.00923681** (centroid `0.0444552`), W=128 L1 **0.00476257** (centroid `0.007862`); `--long-run` (6 presets x 600 steps at 480×270) **3600/3600** pressure solves converged (`unconverged=0`, max liquid fill **1.00017**, max RMS divergence **1.69677e-6**).
+4. **GPU Optics, Pipeline & App Verification**:
+   - `MaterialOptics.hpp` & `GlShaderPipeline.cpp`: calibrated IOR table (`Air=1.0003`, `Ice=1.31`, `Water=1.333`, `SaltWater=1.34`, `Acid=1.38`, `Oil=1.47`, `Glass=1.52`), Planck/Wien `blackbodyHDR`, Snell refraction + critical-angle TIR (`Fresnel=1.0`), Beer-Lambert absorption, continuum/legacy `PHASE_LIQUID` rendering parity, full `ScopedGlState` save/restore, `GlMomentum` failure-path cleanup, continuum mixture eyedropper (`resolveEyedropperMaterial`), SI probe/telemetry units, and `--threads N` CLI flag.
+   - RTX 4070 Ti tests: `--test-app` passed, `--test-gpu-pipeline` passed, `--test-gpu-momentum` passed (`64x48` max error `5.84126e-6`, `480x270` max error `1.39028e-5`, CPU `1.9049 ms` vs GPU `1.5679 ms`), `--test-gpu-world` 6/6 presets passed (max fill `<= 1.00003`, divergence `<= 1.38623e-6`).
+5. **Integrated Verification Summary**:
+   - `ctest --preset win-clang-release`: **12/12 passed** in **25.34 s** (`ContinuumNormalResolution` **10.37 s**).
+   - `ctest --preset win-clang-debug`: **11/11 passed** in **117.12 s** (`extended` excluded, 0 timeouts).
+   - `cppcheck` (`include src/engine src/app tests`, 19 files): **exit 0**.
+   - `clang-format --dry-run --Werror` (all `.hpp`/`.cpp` under `include`, `src`, `tests`): **exit 0**.
+   - `build/pixel_sim.exe` synced with `build/win-clang-release/pixel_sim.exe` (SHA256 `5F192828CFE0EB5813CD130999EF975BC63BC175D2BC3DC7A270498FB03A2ACD`).
+   - Docker Desktop Linux daemon (`npipe:////./pipe/dockerDesktopLinuxEngine`) was unreachable on host during this session, so `linux-asan-ubsan` and `linux-gcc-release` were not executed locally.
 
 ## Compact pressure islands ? 2026-11-14
 
