@@ -32,6 +32,9 @@ function(elementa_configure_target target_name)
         set_property(TARGET ${target_name} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
     endif()
     if(MSVC)
+        if(ELEMENTA_NATIVE_CPU AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|i[3-6]86|x86)$")
+            target_compile_options(${target_name} PRIVATE $<$<CONFIG:Release>:/arch:AVX2>)
+        endif()
         target_compile_options(${target_name} PRIVATE
             /W4
             /utf-8
@@ -210,6 +213,6 @@ endif()
 
 install(TARGETS pixel_sim RUNTIME DESTINATION bin)
 if(ELEMENTA_BUILD_TESTS)
-    install(TARGETS pixel_sim_tests RUNTIME DESTINATION bin)
+    install(TARGETS pixel_sim_tests continuum_tests RUNTIME DESTINATION bin)
 endif()
 install(FILES README.md DESTINATION .)

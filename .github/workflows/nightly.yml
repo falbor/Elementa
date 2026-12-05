@@ -35,7 +35,7 @@ jobs:
 
     steps:
       - name: Checkout nightly branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
 
@@ -93,7 +93,7 @@ jobs:
           Compress-Archive -Path dist/windows-mingw/* -DestinationPath packages/Elementa-nightly-windows-x64-mingw-static.zip -Force
 
       - name: Upload Windows MinGW package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-windows-mingw
           path: packages/Elementa-nightly-windows-x64-mingw-static.zip
@@ -105,7 +105,7 @@ jobs:
 
     steps:
       - name: Checkout nightly branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
 
@@ -122,7 +122,7 @@ jobs:
           Compress-Archive -Path dist/windows-msvc/* -DestinationPath packages/Elementa-nightly-windows-x64-msvc.zip -Force
 
       - name: Upload Windows MSVC package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-windows-msvc
           path: packages/Elementa-nightly-windows-x64-msvc.zip
@@ -134,7 +134,7 @@ jobs:
 
     steps:
       - name: Checkout nightly branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
 
@@ -167,15 +167,48 @@ jobs:
           tar -C dist/linux-x64 -czf packages/Elementa-nightly-linux-x64.tar.gz .
 
       - name: Upload Linux package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-linux-x64
           path: packages/Elementa-nightly-linux-x64.tar.gz
           retention-days: 14
 
+  build-macos:
+    name: Nightly macOS arm64 (GUI + CLI)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout nightly branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
+
+      - name: Ensure Ninja on macOS
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            brew install ninja
+          fi
+
+      - name: Configure, build, test and package
+        run: |
+          cmake --preset macos-clang-release
+          cmake --build --preset macos-clang-release
+          ctest --preset macos-clang-release
+          ./build/macos-clang-release/pixel_sim --benchmark 20
+          cmake --install build/macos-clang-release --prefix dist/macos-arm64
+          mkdir -p packages
+          tar -C dist/macos-arm64 -czf packages/Elementa-nightly-macos-arm64.tar.gz .
+
+      - name: Upload macOS package
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-macos-arm64
+          path: packages/Elementa-nightly-macos-arm64.tar.gz
+          retention-days: 14
+
   publish-nightly:
     name: Publish Nightly Pre-Release
-    needs: [build-windows-mingw, build-windows-msvc, build-linux]
+    needs: [build-windows-mingw, build-windows-msvc, build-linux, build-macos]
     if: >-
       github.event_name != 'workflow_dispatch' ||
       inputs.publish_release
@@ -183,7 +216,7 @@ jobs:
 
     steps:
       - name: Download packaged artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-files
           merge-multiple: true
@@ -201,15 +234,17 @@ jobs:
           Automated **Nightly** build from branch \`nightly\` at commit \`${TARGET_SHA}\` (${BUILD_DATE}).
 
           ### Included Packages
-          - \`Elementa-nightly-windows-x64-mingw-static.zip\`: Standalone Windows x64 GUI + CLI executable (static LLVM-MinGW Clang build)
-          - \`Elementa-nightly-windows-x64-msvc.zip\`: Windows x64 GUI + CLI executable (MSVC build)
+          - \`Elementa-nightly-windows-x64-mingw-static.zip\`: Standalone Windows x64 GUI + CLI executable + unit tests (static LLVM-MinGW Clang build)
+          - \`Elementa-nightly-windows-x64-msvc.zip\`: Windows x64 GUI + CLI executable + unit tests (MSVC build)
           - \`Elementa-nightly-linux-x64.tar.gz\`: Linux x64 GUI + CLI (\`--benchmark\`, \`--dump-ppm\`) + unit tests
+          - \`Elementa-nightly-macos-arm64.tar.gz\`: macOS arm64 GUI + CLI + unit tests
 
           ### SHA-256 Checksums
           \`\`\`text
           $(cat SHA256SUMS.txt)
           \`\`\`
           EOF
+          cat ../release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish rolling nightly-latest pre-release
         env:

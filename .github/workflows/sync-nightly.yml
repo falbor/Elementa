@@ -91,3 +91,11 @@ jobs:
 
           gh workflow run nightly.yml -R "${GITHUB_REPOSITORY}" --ref nightly -f publish_release=true
           echo "Dispatched Nightly Build & Pre-Release on nightly (${TARGET_SHA})."
+          {
+            echo "## Sync Nightly Summary"
+            echo "- **Target commit**: \`${TARGET_SHA}\`"
+            echo "- **CI - Build & Test**: \`${CI_STATUS}\`"
+            echo "- **Code Quality & Static Analysis**: \`${QUAL_STATUS}\`"
+            echo "- **Previous nightly**: \`${NIGHTLY_SHA:-none}\`"
+            echo "- **Action**: Dispatched \`nightly.yml\` on \`nightly\`"
+          } >> "$GITHUB_STEP_SUMMARY"

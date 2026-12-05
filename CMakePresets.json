@@ -179,6 +179,11 @@
     {
       "name": "win-clang-debug",
       "configurePreset": "win-clang-debug",
+      "filter": {
+        "exclude": {
+          "label": "extended"
+        }
+      },
       "output": {
         "outputOnFailure": true
       }
@@ -193,6 +198,11 @@
     {
       "name": "win-msvc-debug",
       "configurePreset": "win-msvc-debug",
+      "filter": {
+        "exclude": {
+          "label": "extended"
+        }
+      },
       "output": {
         "outputOnFailure": true
       }
@@ -214,6 +224,11 @@
     {
       "name": "linux-asan-ubsan",
       "configurePreset": "linux-asan-ubsan",
+      "filter": {
+        "exclude": {
+          "label": "extended"
+        }
+      },
       "output": {
         "outputOnFailure": true
       }

@@ -21,7 +21,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: List available CMake presets
         run: cmake --list-presets=all
@@ -32,7 +32,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Ensure Clang, Ninja and SDL3/OpenGL dependencies
         run: |
@@ -60,7 +60,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install cppcheck
         run: |
@@ -78,16 +78,17 @@ jobs:
             --suppress=missingIncludeSystem \
             --suppress=normalCheckLevelMaxBranches \
             -I include \
-            include src/engine src/app/main.cpp tests \
+            include src/engine src/app tests \
             2> cppcheck-report.txt || true
 
           echo "## Cppcheck Static Analysis" >> "$GITHUB_STEP_SUMMARY"
           if [ -s cppcheck-report.txt ]; then
+            cat cppcheck-report.txt
             echo '```text' >> "$GITHUB_STEP_SUMMARY"
             head -n 120 cppcheck-report.txt >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "No warnings reported by cppcheck." >> "$GITHUB_STEP_SUMMARY"
+            echo "No warnings reported by cppcheck across include, src/engine, src/app, and tests." >> "$GITHUB_STEP_SUMMARY"
           fi
 
           # Fail only on hard cppcheck errors
@@ -99,7 +100,7 @@ jobs:
             --suppress=missingIncludeSystem \
             --suppress=normalCheckLevelMaxBranches \
             -I include \
-            include src/engine src/app/main.cpp tests
+            include src/engine src/app tests
 
   clang-format-audit:
     name: Formatting Audit (clang-format)
@@ -107,7 +108,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install clang-format
         run: |
