@@ -29,6 +29,7 @@ jobs:
   build-windows-mingw:
     name: Nightly Windows x64 (MinGW Static)
     runs-on: windows-latest
+    timeout-minutes: 25
     outputs:
       target_sha: ${{ steps.meta.outputs.sha }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
@@ -102,6 +103,7 @@ jobs:
   build-windows-msvc:
     name: Nightly Windows x64 (MSVC)
     runs-on: windows-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout nightly branch
@@ -131,6 +133,7 @@ jobs:
   build-linux:
     name: Nightly Linux x64 (GUI + CLI + ASan/UBSan)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout nightly branch
@@ -176,6 +179,7 @@ jobs:
   build-macos:
     name: Nightly macOS arm64 (GUI + CLI)
     runs-on: macos-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout nightly branch
@@ -213,6 +217,7 @@ jobs:
       github.event_name != 'workflow_dispatch' ||
       inputs.publish_release
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Download packaged artifacts

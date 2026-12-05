@@ -24,6 +24,7 @@ jobs:
   prepare:
     name: Prepare Release Metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     outputs:
       version: ${{ steps.meta.outputs.version }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
@@ -66,6 +67,7 @@ jobs:
     name: Stable Windows x64 (MinGW Static)
     needs: prepare
     runs-on: windows-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -115,6 +117,7 @@ jobs:
     name: Stable Windows x64 (MSVC)
     needs: prepare
     runs-on: windows-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -146,6 +149,7 @@ jobs:
     name: Stable ${{ matrix.os_label }} (GUI + CLI)
     needs: prepare
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -204,6 +208,7 @@ jobs:
     name: Stable Verification (Linux ASan + UBSan)
     needs: prepare
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -232,6 +237,7 @@ jobs:
     name: Publish Stable GitHub Release
     needs: [prepare, build-windows-mingw, build-windows-msvc, build-unix, verify-sanitizers]
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Download release packages

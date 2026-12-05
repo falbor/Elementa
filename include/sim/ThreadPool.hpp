@@ -35,6 +35,8 @@ public:
         if (hw == 0) hw = 4;
         const unsigned totalThreads = std::clamp(hw, 1u, 64u);
         const unsigned workersCount = totalThreads > 1 ? totalThreads - 1 : 0;
+        const unsigned hwConcurrency = std::max(1u, std::thread::hardware_concurrency());
+        m_oversubscribed = totalThreads > hwConcurrency;
 
         m_workers.reserve(workersCount);
         for (unsigned i = 0; i < workersCount; ++i) {
@@ -45,10 +47,10 @@ public:
     ~ThreadPool() {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            m_stop.store(true, std::memory_order_release);
+            m_stop.store(true, std::memory_order_seq_cst);
             m_epoch.fetch_add(1, std::memory_order_seq_cst);
+            m_cvStart.notify_all();
         }
-        m_cvStart.notify_all();
         for (auto &t : m_workers) {
             if (t.joinable()) t.join();
         }
@@ -79,13 +81,12 @@ public:
         m_end = end;
         m_chunks = chunks;
         m_nextChunk.store(1, std::memory_order_relaxed); // Chunk 0 executed by caller
-        m_activeWorkers.store(static_cast<int>(m_workers.size()), std::memory_order_release);
+        m_activeWorkers.store(static_cast<int>(m_workers.size()), std::memory_order_seq_cst);
         m_epoch.fetch_add(1, std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
 
         if (m_sleepingWorkers.load(std::memory_order_seq_cst) > 0) {
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-            }
+            std::lock_guard<std::mutex> lock(m_mutex);
             m_cvStart.notify_all();
         }
 
@@ -97,20 +98,23 @@ public:
             executeChunk(c, begin, end, chunks, adapter, m_taskCtx);
         }
 
-        for (int spin = 0; spin < 1024; ++spin) {
-            if (m_activeWorkers.load(std::memory_order_acquire) == 0) {
-                m_taskFn = nullptr;
-                m_taskCtx = nullptr;
-                return;
+        if (!m_oversubscribed) {
+            for (int spin = 0; spin < 1024; ++spin) {
+                if (m_activeWorkers.load(std::memory_order_seq_cst) == 0) {
+                    m_taskFn = nullptr;
+                    m_taskCtx = nullptr;
+                    return;
+                }
+                detail::cpuRelax();
             }
-            detail::cpuRelax();
         }
 
-        if (m_activeWorkers.load(std::memory_order_acquire) != 0) {
+        if (m_activeWorkers.load(std::memory_order_seq_cst) != 0) {
             std::unique_lock<std::mutex> lock(m_doneMutex);
             m_callerWaiting.store(true, std::memory_order_seq_cst);
-            m_cvDone.wait(lock, [this]() { return m_activeWorkers.load(std::memory_order_acquire) == 0; });
-            m_callerWaiting.store(false, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            m_cvDone.wait(lock, [this]() { return m_activeWorkers.load(std::memory_order_seq_cst) == 0; });
+            m_callerWaiting.store(false, std::memory_order_seq_cst);
         }
         m_taskFn = nullptr;
         m_taskCtx = nullptr;
@@ -131,11 +135,12 @@ private:
     void workerLoop() {
         uint64_t seenEpoch = 0;
         while (true) {
-            uint64_t curEpoch = m_epoch.load(std::memory_order_acquire);
-            if (curEpoch == seenEpoch) {
+            if (m_stop.load(std::memory_order_seq_cst)) return;
+            uint64_t curEpoch = m_epoch.load(std::memory_order_seq_cst);
+            if (curEpoch == seenEpoch && !m_oversubscribed) {
                 for (int spin = 0; spin < 512; ++spin) {
-                    if (m_stop.load(std::memory_order_acquire)) return;
-                    curEpoch = m_epoch.load(std::memory_order_acquire);
+                    if (m_stop.load(std::memory_order_seq_cst)) return;
+                    curEpoch = m_epoch.load(std::memory_order_seq_cst);
                     if (curEpoch != seenEpoch) break;
                     detail::cpuRelax();
                 }
@@ -144,14 +149,16 @@ private:
             if (curEpoch == seenEpoch) {
                 std::unique_lock<std::mutex> lock(m_mutex);
                 m_sleepingWorkers.fetch_add(1, std::memory_order_seq_cst);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 m_cvStart.wait(lock, [this, seenEpoch]() {
-                    return m_stop.load(std::memory_order_acquire) ||
-                           m_epoch.load(std::memory_order_acquire) != seenEpoch;
+                    return m_stop.load(std::memory_order_seq_cst) ||
+                           m_epoch.load(std::memory_order_seq_cst) != seenEpoch;
                 });
                 m_sleepingWorkers.fetch_sub(1, std::memory_order_relaxed);
-                if (m_stop.load(std::memory_order_acquire)) return;
-                curEpoch = m_epoch.load(std::memory_order_acquire);
+                if (m_stop.load(std::memory_order_seq_cst)) return;
+                curEpoch = m_epoch.load(std::memory_order_seq_cst);
             }
+            if (m_stop.load(std::memory_order_seq_cst)) return;
 
             seenEpoch = curEpoch;
             const TaskFn fn = m_taskFn;
@@ -169,6 +176,7 @@ private:
             }
 
             if (m_activeWorkers.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (m_callerWaiting.load(std::memory_order_seq_cst)) {
                     std::lock_guard<std::mutex> lock(m_doneMutex);
                     m_cvDone.notify_one();
@@ -188,6 +196,7 @@ private:
     int m_begin = 0;
     int m_end = 0;
     int m_chunks = 0;
+    bool m_oversubscribed = false;
 
     alignas(64) std::atomic<uint64_t> m_epoch{0};
     alignas(64) std::atomic<int> m_nextChunk{0};
