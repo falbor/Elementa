@@ -43,6 +43,15 @@ private:
         int node[4];
         double weight[4];
     };
+    struct CompactRow {
+        int left, right, up, down;
+        float anchor, l, r, u, d;
+        float forwardL, forwardU, backwardR, backwardD, inverse, center;
+    };
+    struct CoarseEntry {
+        int compact;
+        CoarseWeights weights;
+    };
     std::vector<CoarseWeights> m_coarseWeights;
     std::vector<double> m_coarseFactor, m_coarseRhs, m_coarseSolution;
     int m_coarseCount = 0;
@@ -53,6 +62,17 @@ private:
     std::vector<double> m_pressure;
     std::vector<float> m_diag, m_rhs, m_residual, m_direction, m_product;
     std::vector<float> m_faceX, m_faceY;
+    std::vector<uint8_t> m_visited, m_pinned, m_islandConverged;
+    std::vector<int> m_component, m_componentSizes, m_eligible, m_componentRank, m_coarseNodes;
+    std::vector<int> m_rowStencilCount, m_rowStencilOffset, m_localIndex;
+    std::vector<int> m_islandOffset, m_islandWrite, m_islandOrder, m_islandIterations, m_islandCells, m_sliceOffset;
+    std::vector<CompactRow> m_rows;
+    std::vector<CoarseEntry> m_cCoarseEntries;
+    std::vector<float> m_cResidual, m_cDirection, m_cProduct, m_cForward, m_cPreconditioned;
+    std::vector<double> m_cPressure;
+    std::vector<double> m_chunkReduction, m_chunkDiv;
+    std::vector<float> m_chunkMinDens, m_chunkMaxDens;
+    std::vector<int> m_chunkCount;
 };
 
 } // namespace sim

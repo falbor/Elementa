@@ -1,16 +1,19 @@
-#include "sim/SimWorld.hpp"
 #include "sim/ContinuumInterface.hpp"
+#include "sim/SimWorld.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace sim {
 
 namespace {
 
-float liquidViscosity(MaterialId material) {
+constexpr float liquidViscosity(MaterialId material) noexcept {
     switch (material) {
     case MaterialId::Oil:
         return 0.12f;
@@ -30,6 +33,27 @@ float liquidViscosity(MaterialId material) {
         return 0.008f;
     }
 }
+
+constexpr std::array<float, kMaterialCount> buildLiquidViscosityLut() noexcept {
+    std::array<float, kMaterialCount> lut{};
+    for (size_t id = 0; id < kMaterialCount; ++id) {
+        const auto m = static_cast<MaterialId>(id);
+        if (kMaterialTable[id].phase == PhaseState::Liquid) lut[id] = liquidViscosity(m);
+    }
+    return lut;
+}
+
+inline constexpr auto kLiquidViscosityLut = buildLiquidViscosityLut();
+
+constexpr uint32_t buildLiquidMask() noexcept {
+    uint32_t mask = 0;
+    for (size_t id = 0; id < kMaterialCount; ++id)
+        if (kMaterialTable[id].phase == PhaseState::Liquid) mask |= (1u << id);
+    return mask;
+}
+
+inline constexpr uint32_t kLiquidMask = buildLiquidMask();
+
 } // namespace
 
 void SimWorld::enableContinuum() {
@@ -54,12 +78,16 @@ void SimWorld::enableContinuum() {
         if (getMaterial(fromIdx(m_mat[i])).phase != PhaseState::Liquid) return 0.0f;
         return vertical ? m_vy[i] : m_vx[i];
     };
-    for (int y = 0; y < m_height; ++y)
-        for (int x = 0; x <= m_width; ++x)
-            m_contU[y * (m_width + 1) + x] = 0.5f * (liquidVelocity(x - 1, y, false) + liquidVelocity(x, y, false));
-    for (int y = 0; y <= m_height; ++y)
-        for (int x = 0; x < m_width; ++x)
-            m_contV[y * m_width + x] = 0.5f * (liquidVelocity(x, y - 1, true) + liquidVelocity(x, y, true));
+    m_pool.parallelFor(0, m_height, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y)
+            for (int x = 0; x <= m_width; ++x)
+                m_contU[y * (m_width + 1) + x] = 0.5f * (liquidVelocity(x - 1, y, false) + liquidVelocity(x, y, false));
+    });
+    m_pool.parallelFor(0, m_height + 1, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y)
+            for (int x = 0; x < m_width; ++x)
+                m_contV[y * m_width + x] = 0.5f * (liquidVelocity(x, y - 1, true) + liquidVelocity(x, y, true));
+    });
 }
 
 void SimWorld::resetContinuumCell(int i, MaterialId material) {
@@ -70,13 +98,13 @@ void SimWorld::resetContinuumCell(int i, MaterialId material) {
 void SimWorld::refreshContinuumProxy(int i, const std::array<const float *, kMaterialCount> *amounts) {
     float maximum = 0.02f;
     MaterialId dominant = MaterialId::Air;
-    for (const auto &material : getAllMaterials()) {
-        if (material.id == MaterialId::Air) continue;
-        const float amount =
-            amounts ? (*amounts)[static_cast<size_t>(material.id)][i] : m_continuum->field(material.id)[i];
+    const uint32_t mask = m_continuum->activeSpeciesMask() & ~1u;
+    for (uint32_t m = mask; m; m &= m - 1) {
+        const size_t id = static_cast<size_t>(std::countr_zero(m));
+        const float amount = amounts ? (*amounts)[id][i] : m_continuum->field(static_cast<MaterialId>(id))[i];
         if (amount > maximum) {
             maximum = amount;
-            dominant = material.id;
+            dominant = static_cast<MaterialId>(id);
         }
     }
     m_mat[i] = toIdx(dominant);
@@ -98,10 +126,13 @@ void SimWorld::setFluidStateAt(MaterialId species, int x, int y, float amount, f
                           : species == MaterialId::Acid                                ? 100.0f
                                                                                        : 0.0f);
     double energy = 0.0, capacity = 0.0;
-    for (const auto &material : getAllMaterials()) {
-        const double c = m_continuum->amount(material.id, x, y) * material.heatCapacity;
+    for (uint32_t m = m_continuum->activeSpeciesMask(); m; m &= m - 1) {
+        const size_t id = static_cast<size_t>(std::countr_zero(m));
+        const auto matId = static_cast<MaterialId>(id);
+        const double c = m_continuum->amount(matId, x, y) * kMaterialTable[id].heatCapacity;
+        if (c == 0.0) continue;
         capacity += c;
-        energy += c * m_continuum->temperature(material.id, x, y);
+        energy += c * m_continuum->temperature(matId, x, y);
     }
     if (capacity > 0.0) m_tempK[index(x, y)] = static_cast<float>(energy / capacity);
     refreshContinuumProxy(index(x, y));
@@ -117,46 +148,42 @@ float SimWorld::fluidAmountAt(MaterialId species, int x, int y) const {
 }
 
 std::array<float, 4> SimWorld::fluidVisualAt(int x, int y) const {
-    std::array<float, 4> result{};
-    if (!m_continuum || !inBounds(x, y)) return result;
-    float weight = 0.0f, liquid = 0.0f, gas = 0.0f;
-    for (const auto &material : getAllMaterials()) {
-        if (!ContinuumTransport::isSpecies(material.id)) continue;
-        const float amount = m_continuum->amount(material.id, x, y);
-        const bool isLiquid = material.phase == PhaseState::Liquid;
-        if (isLiquid)
-            liquid += amount;
-        else
-            gas += amount;
-        const float optical = amount * (isLiquid ? 1.0f : 0.6f);
-        weight += optical;
-        result[0] += optical * material.baseR / 255.0f;
-        result[1] += optical * material.baseG / 255.0f;
-        result[2] += optical * material.baseB / 255.0f;
-    }
-    result[3] = 1.0f - (1.0f - std::clamp(liquid, 0.0f, 1.0f)) * std::exp(-gas * 0.65f);
-    if (weight > 0.0f)
-        for (int c = 0; c < 3; ++c)
-            result[c] *= result[3] / weight;
-    return result;
+    if (!m_continuum || !inBounds(x, y)) return {};
+    return m_continuum->visualAt(x, y);
 }
 
 void SimWorld::refreshContinuumThermalProperties() {
-    std::fill(m_contCapacity.begin(), m_contCapacity.end(), 0.0f);
-    std::fill(m_contConductivity.begin(), m_contConductivity.end(), 0.0f);
-    std::vector<float> fill(m_count, 0.0f);
-    for (const auto &material : getAllMaterials()) {
-        const auto amounts = m_continuum->field(material.id);
-        for (int i = 0; i < m_count; ++i) {
-            m_contCapacity[i] += amounts[i] * material.heatCapacity;
-            m_contConductivity[i] += amounts[i] * material.thermalConductivity;
-            fill[i] += amounts[i];
+    const uint32_t mask = m_continuum->activeSpeciesMask();
+    std::array<const float *, kMaterialCount> amounts{};
+    std::array<float, kMaterialCount> heatCap{}, thermCond{};
+    size_t activeCount = 0;
+    for (uint32_t m = mask; m; m &= m - 1) {
+        const size_t id = static_cast<size_t>(std::countr_zero(m));
+        amounts[activeCount] = m_continuum->field(static_cast<MaterialId>(id)).data();
+        heatCap[activeCount] = kMaterialTable[id].heatCapacity;
+        thermCond[activeCount] = kMaterialTable[id].thermalConductivity;
+        ++activeCount;
+    }
+
+    const int W = m_width, H = m_height;
+    float *__restrict capOut = m_contCapacity.data();
+    float *__restrict condOut = m_contConductivity.data();
+    m_pool.parallelFor(0, H, [&](int y0, int y1) {
+        const int begin = y0 * W;
+        const int end = y1 * W;
+        for (int i = begin; i < end; ++i) {
+            float cap = 0.0f, cond = 0.0f, fill = 0.0f;
+            for (size_t s = 0; s < activeCount; ++s) {
+                const float q = amounts[s][i];
+                if (q == 0.0f) continue;
+                cap += q * heatCap[s];
+                cond += q * thermCond[s];
+                fill += q;
+            }
+            capOut[i] = std::max(1e-6f, cap);
+            condOut[i] = fill > 0.0f ? cond / fill : 0.0f;
         }
-    }
-    for (int i = 0; i < m_count; ++i) {
-        m_contCapacity[i] = std::max(1e-6f, m_contCapacity[i]);
-        m_contConductivity[i] = fill[i] > 0.0f ? m_contConductivity[i] / fill[i] : 0.0f;
-    }
+    });
 }
 
 void SimWorld::stepContinuum() {
@@ -167,59 +194,111 @@ void SimWorld::stepContinuum() {
     m_continuum->synchronizeTemperature(m_tempK);
     m_continuum->age(MaterialId::Smoke, 1.0f, true);
     m_continuum->age(MaterialId::Steam, 0.4f, false);
-    std::fill(m_contVolume.begin(), m_contVolume.end(), 0.0f);
-    std::fill(m_contDensity.begin(), m_contDensity.end(), 0.0f);
-    std::fill(m_contViscosity.begin(), m_contViscosity.end(), 0.0f);
-    float minimumDensity = 1e30f, maximumDensity = 0.0f;
-    for (const auto &material : getAllMaterials()) {
-        if (material.phase != PhaseState::Liquid) continue;
-        const auto amounts = m_continuum->field(material.id);
-        for (int i = 0; i < m_count; ++i) {
-            m_contVolume[i] += amounts[i];
-            m_contDensity[i] += amounts[i] * material.density;
-            m_contViscosity[i] += amounts[i] * liquidViscosity(material.id);
-        }
+
+    const uint32_t liquidMask = m_continuum->activeSpeciesMask() & kLiquidMask;
+    std::array<const float *, kMaterialCount> liqAmounts{};
+    std::array<float, kMaterialCount> liqDens{}, liqVisc{};
+    size_t liqCount = 0;
+    for (uint32_t m = liquidMask; m; m &= m - 1) {
+        const size_t id = static_cast<size_t>(std::countr_zero(m));
+        liqAmounts[liqCount] = m_continuum->field(static_cast<MaterialId>(id)).data();
+        liqDens[liqCount] = kMaterialTable[id].density;
+        liqVisc[liqCount] = kLiquidViscosityLut[id];
+        ++liqCount;
     }
-    for (int y = 0; y < H; ++y) {
-        for (int x = 0; x < W; ++x) {
-            const int i = y * W + x;
-            computeGravityAt(x, y, m_contGravityX[i], m_contGravityY[i]);
-            m_contDensity[i] = m_contVolume[i] > 1e-6f ? m_contDensity[i] / m_contVolume[i] : 1.0f;
-            m_contViscosity[i] = m_contVolume[i] > 1e-6f ? m_contViscosity[i] / m_contVolume[i] : 0.0f;
-            m_solidMask[i] = getMaterial(fromIdx(m_mat[i])).isSolidObstacle() ||
-                             getMaterial(fromIdx(m_mat[i])).phase == PhaseState::Powder ||
-                             (closed && (x == 0 || y == 0 || x == W - 1 || y == H - 1));
-            if (!m_solidMask[i] && m_contVolume[i] > 1e-6f) {
-                minimumDensity = std::min(minimumDensity, m_contDensity[i]);
-                maximumDensity = std::max(maximumDensity, m_contDensity[i]);
+
+    constexpr int kChunks = 32;
+    const int chunks = H >= kChunks ? kChunks : 1;
+    std::array<float, kChunks> chunkMinDens{}, chunkMaxDens{};
+    m_pool.parallelFor(0, chunks, [&](int c0, int c1) {
+        for (int c = c0; c < c1; ++c) {
+            const int y0 = (c * H) / chunks;
+            const int y1 = ((c + 1) * H) / chunks;
+            float localMin = std::numeric_limits<float>::max();
+            float localMax = 0.0f;
+            for (int y = y0; y < y1; ++y) {
+                const int row = y * W;
+                const bool borderY = closed && (y == 0 || y == H - 1);
+                for (int x = 0; x < W; ++x) {
+                    const int i = row + x;
+                    float vol = 0.0f, dens = 0.0f, visc = 0.0f;
+                    for (size_t s = 0; s < liqCount; ++s) {
+                        const float q = liqAmounts[s][i];
+                        if (q == 0.0f) continue;
+                        vol += q;
+                        dens += q * liqDens[s];
+                        visc += q * liqVisc[s];
+                    }
+                    computeGravityAt(x, y, m_contGravityX[i], m_contGravityY[i]);
+                    m_contVolume[i] = vol;
+                    const float invVol = vol > 1e-6f ? (1.0f / vol) : 0.0f;
+                    const float cellDens = vol > 1e-6f ? dens * invVol : 1.0f;
+                    m_contDensity[i] = cellDens;
+                    m_contViscosity[i] = vol > 1e-6f ? visc * invVol : 0.0f;
+                    const auto &matProps = getMaterial(fromIdx(m_mat[i]));
+                    const uint8_t isSolid = (matProps.isSolidObstacle() || matProps.phase == PhaseState::Powder ||
+                                             borderY || (closed && (x == 0 || x == W - 1)))
+                                                ? 1u
+                                                : 0u;
+                    m_solidMask[i] = isSolid;
+                    if (!isSolid && vol > 1e-6f) {
+                        localMin = std::min(localMin, cellDens);
+                        localMax = std::max(localMax, cellDens);
+                    }
+                }
             }
+            chunkMinDens[c] = localMin;
+            chunkMaxDens[c] = localMax;
         }
+    });
+
+    float minimumDensity = std::numeric_limits<float>::max(), maximumDensity = 0.0f;
+    for (int c = 0; c < chunks; ++c) {
+        minimumDensity = std::min(minimumDensity, chunkMinDens[c]);
+        maximumDensity = std::max(maximumDensity, chunkMaxDens[c]);
     }
+
     m_continuumMomentum->advance(m_contU, m_contV, m_contViscosity, m_solidMask, 1.0f, closed);
     // Advected face momentum under gravity; pressure projects the liquid
     // domain against its free surface, rather than moving whole material cells.
-    for (int y = 0; y < H; ++y) {
-        for (int x = 0; x <= W; ++x) {
-            const int l = y * W + std::max(0, x - 1), r = y * W + std::min(W - 1, x);
-            float gx = 0.0f, gy = 0.0f;
-            computeGravityAt(std::min(x, W - 1), y, gx, gy);
-            const bool wet = m_contVolume[l] > 1e-6f || m_contVolume[r] > 1e-6f;
-            float &speed = m_contU[y * (W + 1) + x];
-            speed = wet ? std::clamp((speed + gx) * 0.995f + 0.01f * (m_airVx[l] + m_airVx[r]), -4.0f, 4.0f) : 0.0f;
+    m_pool.parallelFor(0, H, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const int row = y * W;
+            const int fxRow = y * (W + 1);
+            for (int x = 0; x <= W; ++x) {
+                const int l = row + std::max(0, x - 1), r = row + std::min(W - 1, x);
+                const bool wet = m_contVolume[l] > 1e-6f || m_contVolume[r] > 1e-6f;
+                float &speed = m_contU[fxRow + x];
+                if (wet) {
+                    const float gx = 0.5f * (m_contGravityX[l] + m_contGravityX[r]);
+                    speed = std::clamp((speed + gx) * 0.995f + 0.01f * (m_airVx[l] + m_airVx[r]), -4.0f, 4.0f);
+                } else {
+                    speed = 0.0f;
+                }
+            }
         }
-    }
-    for (int y = 0; y <= H; ++y) {
-        for (int x = 0; x < W; ++x) {
-            const int a = std::max(0, y - 1) * W + x, b = std::min(H - 1, y) * W + x;
-            float gx = 0.0f, gy = 0.0f;
-            computeGravityAt(x, std::min(y, H - 1), gx, gy);
-            const bool wet = m_contVolume[a] > 1e-6f || m_contVolume[b] > 1e-6f;
-            float &speed = m_contV[y * W + x];
-            speed = wet ? std::clamp((speed + gy) * 0.995f + 0.01f * (m_airVy[a] + m_airVy[b]), -4.0f, 4.0f) : 0.0f;
+    });
+    m_pool.parallelFor(0, H + 1, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const int aRow = std::max(0, y - 1) * W;
+            const int bRow = std::min(H - 1, y) * W;
+            const int fyRow = y * W;
+            for (int x = 0; x < W; ++x) {
+                const int a = aRow + x, b = bRow + x;
+                const bool wet = m_contVolume[a] > 1e-6f || m_contVolume[b] > 1e-6f;
+                float &speed = m_contV[fyRow + x];
+                if (wet) {
+                    const float gy = 0.5f * (m_contGravityY[a] + m_contGravityY[b]);
+                    speed = std::clamp((speed + gy) * 0.995f + 0.01f * (m_airVy[a] + m_airVy[b]), -4.0f, 4.0f);
+                } else {
+                    speed = 0.0f;
+                }
+            }
         }
-    }
+    });
+
     const auto pressureTime = Clock::now();
-    reconstructSurface(W, H, m_contVolume, m_solidMask, m_contSurface);
+    reconstructSurface(W, H, m_contVolume, m_solidMask, m_contSurface, &m_pool);
     // Atmospheric pressure starts at the actual free surface. Extending the
     // pressure domain into a band of air supports dilute liquid in mid-air.
     const auto projection =
@@ -228,76 +307,130 @@ void SimWorld::stepContinuum() {
     m_stats.continuumDivergence = projection.divergenceAfter;
     m_stats.continuumPressureIterations = projection.iterations;
     m_stats.continuumPressureConverged = projection.converged;
+
     // Limit the entire projected field by one factor: unlike per-face clipping,
     // this preserves its divergence constraint during strong shock impulses.
+    std::array<float, kChunks> chunkMaxU{}, chunkMaxV{};
+    m_pool.parallelFor(0, chunks, [&](int c0, int c1) {
+        for (int c = c0; c < c1; ++c) {
+            const int y0 = (c * H) / chunks;
+            const int y1 = ((c + 1) * H) / chunks;
+            float maxU = 0.0f, maxV = 0.0f;
+            for (size_t i = static_cast<size_t>(y0) * (W + 1); i < static_cast<size_t>(y1) * (W + 1); ++i)
+                maxU = std::max(maxU, std::abs(m_contU[i]));
+            const int vy1 = (c == chunks - 1) ? (H + 1) : y1;
+            for (size_t i = static_cast<size_t>(y0) * W; i < static_cast<size_t>(vy1) * W; ++i)
+                maxV = std::max(maxV, std::abs(m_contV[i]));
+            chunkMaxU[c] = maxU;
+            chunkMaxV[c] = maxV;
+        }
+    });
     float maximumSpeed = 0.0f;
-    for (float speed : m_contU)
-        maximumSpeed = std::max(maximumSpeed, std::abs(speed));
-    for (float speed : m_contV)
-        maximumSpeed = std::max(maximumSpeed, std::abs(speed));
+    for (int c = 0; c < chunks; ++c)
+        maximumSpeed = std::max({maximumSpeed, chunkMaxU[c], chunkMaxV[c]});
     if (maximumSpeed > 4.0f) {
         const float scale = 4.0f / maximumSpeed;
-        for (float &speed : m_contU)
-            speed *= scale;
-        for (float &speed : m_contV)
-            speed *= scale;
+        m_pool.parallelFor(0, H, [&](int y0, int y1) {
+            for (size_t i = static_cast<size_t>(y0) * (W + 1); i < static_cast<size_t>(y1) * (W + 1); ++i)
+                m_contU[i] *= scale;
+        });
+        m_pool.parallelFor(0, H + 1, [&](int y0, int y1) {
+            for (size_t i = static_cast<size_t>(y0) * W; i < static_cast<size_t>(y1) * W; ++i)
+                m_contV[i] *= scale;
+        });
     }
+
     const auto transportTime = Clock::now();
     m_continuum->advectLiquids(m_contU, m_contV, m_solidMask, 1.0f, closed);
     m_continuum->separateLiquids(m_contGravityX, m_contGravityY, m_solidMask, 1.0f);
 
-    std::vector<float> gasU(m_contU.size()), gasV(m_contV.size());
-    for (int y = 0; y < H; ++y)
-        for (int x = 0; x <= W; ++x)
-            gasU[y * (W + 1) + x] = 0.5f * (m_airVx[y * W + std::max(0, x - 1)] + m_airVx[y * W + std::min(W - 1, x)]);
-    for (int y = 0; y <= H; ++y)
-        for (int x = 0; x < W; ++x)
-            gasV[y * W + x] = 0.5f * (m_airVy[std::max(0, y - 1) * W + x] + m_airVy[std::min(H - 1, y) * W + x]);
+    auto &gasU = m_continuum->gasScratchU();
+    auto &gasV = m_continuum->gasScratchV();
+    m_pool.parallelFor(0, H, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const int row = y * W;
+            const int fxRow = y * (W + 1);
+            for (int x = 0; x <= W; ++x)
+                gasU[fxRow + x] = 0.5f * (m_airVx[row + std::max(0, x - 1)] + m_airVx[row + std::min(W - 1, x)]);
+        }
+    });
+    m_pool.parallelFor(0, H + 1, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const int aRow = std::max(0, y - 1) * W;
+            const int bRow = std::min(H - 1, y) * W;
+            const int fyRow = y * W;
+            for (int x = 0; x < W; ++x)
+                gasV[fyRow + x] = 0.5f * (m_airVy[aRow + x] + m_airVy[bRow + x]);
+        }
+    });
     m_continuum->advect(gasU, gasV, m_solidMask, 1.0f, closed, PhaseState::EmptyGas);
     m_continuum->diffuseGases(m_solidMask, 1.0f);
 
     const auto viewTime = Clock::now();
     // A dominant-material view supports the existing inspector and reaction
     // bridge. Species fields, including sub-threshold tails, own the mass.
+    const uint32_t activeMask = m_continuum->activeSpeciesMask();
+    std::array<size_t, kMaterialCount> activeIds{};
     std::array<const float *, kMaterialCount> amounts{}, heat{}, age{};
-    for (size_t id = 0; id < kMaterialCount; ++id) {
-        amounts[id] = m_continuum->field(static_cast<MaterialId>(id)).data();
-        heat[id] = m_continuum->heatField(static_cast<MaterialId>(id)).data();
-        age[id] = m_continuum->ageField(static_cast<MaterialId>(id)).data();
+    std::array<float, kMaterialCount> heatCap{};
+    size_t activeCount = 0;
+    for (uint32_t m = activeMask; m; m &= m - 1) {
+        const size_t id = static_cast<size_t>(std::countr_zero(m));
+        const auto matId = static_cast<MaterialId>(id);
+        activeIds[activeCount] = id;
+        amounts[activeCount] = m_continuum->field(matId).data();
+        heat[activeCount] = m_continuum->heatField(matId).data();
+        age[activeCount] = m_continuum->ageField(matId).data();
+        heatCap[activeCount] = kMaterialTable[id].heatCapacity;
+        ++activeCount;
     }
+
+    std::array<int, kMaterialCount> activeSlot{};
+    activeSlot.fill(-1);
+    for (size_t s = 0; s < activeCount; ++s)
+        activeSlot[activeIds[s]] = static_cast<int>(s);
+
     m_pool.parallelFor(0, H, [&](int y0, int y1) {
-        for (int i = y0 * W; i < y1 * W; ++i) {
-            const auto old = fromIdx(m_mat[i]);
-            if (old != MaterialId::Air && !ContinuumTransport::isSpecies(old)) continue;
-            float dominantAmount = 0.02f;
-            auto dominant = MaterialId::Air;
-            double energy = 0.0, capacity = 0.0;
-            for (size_t id = 0; id < kMaterialCount; ++id) {
-                const auto &material = kMaterialTable[id];
-                const float value = amounts[id][i];
-                if (value == 0.0f) continue;
-                const double cellCapacity = value * material.heatCapacity;
-                capacity += cellCapacity;
-                energy += static_cast<double>(heat[id][i]) * material.heatCapacity;
-                if (material.id != MaterialId::Air && value > dominantAmount) {
-                    dominantAmount = value;
-                    dominant = material.id;
+        for (int y = y0; y < y1; ++y) {
+            const int row = y * W;
+            const int fxRow = y * (W + 1);
+            for (int x = 0; x < W; ++x) {
+                const int i = row + x;
+                const auto old = fromIdx(m_mat[i]);
+                if (old != MaterialId::Air && !ContinuumTransport::isSpecies(old)) continue;
+                float dominantAmount = 0.02f;
+                auto dominant = MaterialId::Air;
+                double energy = 0.0, capacity = 0.0;
+                for (size_t s = 0; s < activeCount; ++s) {
+                    const float value = amounts[s][i];
+                    if (value == 0.0f) continue;
+                    const double hc = heatCap[s];
+                    capacity += value * hc;
+                    energy += static_cast<double>(heat[s][i]) * hc;
+                    const auto matId = static_cast<MaterialId>(activeIds[s]);
+                    if (matId != MaterialId::Air && value > dominantAmount) {
+                        dominantAmount = value;
+                        dominant = matId;
+                    }
                 }
-            }
-            m_mat[i] = toIdx(dominant);
-            if (capacity > 1e-8) m_tempK[i] = std::clamp(static_cast<float>(energy / capacity), 1.0f, 8000.0f);
-            if (dominant != MaterialId::Air) {
-                m_vx[i] = 0.5f * (m_contU[(i / W) * (W + 1) + i % W] + m_contU[(i / W) * (W + 1) + i % W + 1]);
-                m_vy[i] = 0.5f * (m_contV[i] + m_contV[i + W]);
-                const auto id = static_cast<size_t>(dominant);
-                m_life[i] = age[id][i] / amounts[id][i];
-                if (getMaterial(dominant).phase == PhaseState::EmptyGas) {
-                    m_vx[i] = m_airVx[i];
-                    m_vy[i] = m_airVy[i];
+                m_mat[i] = toIdx(dominant);
+                if (capacity > 1e-8) m_tempK[i] = std::clamp(static_cast<float>(energy / capacity), 1.0f, 8000.0f);
+                if (dominant != MaterialId::Air) {
+                    if (getMaterial(dominant).phase == PhaseState::EmptyGas) {
+                        m_vx[i] = m_airVx[i];
+                        m_vy[i] = m_airVy[i];
+                    } else {
+                        m_vx[i] = 0.5f * (m_contU[fxRow + x] + m_contU[fxRow + x + 1]);
+                        m_vy[i] = 0.5f * (m_contV[i] + m_contV[i + W]);
+                    }
+                    const int slot = activeSlot[static_cast<size_t>(dominant)];
+                    m_life[i] = age[slot][i] / amounts[slot][i];
                 }
             }
         }
     });
+    m_continuum->refreshVisual();
+
     const auto endTime = Clock::now();
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     m_stats.continuumMomentumMs = ms(beginTime, pressureTime);

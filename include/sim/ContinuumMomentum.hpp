@@ -3,8 +3,8 @@
 #include "sim/ThreadPool.hpp"
 #include <cstdint>
 #include <functional>
-#include <utility>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace sim {
@@ -32,6 +32,7 @@ private:
         float coefficient[4], inverseDiagonal;
     };
     std::vector<DiffusionStencil> m_diffusion;
+    std::vector<int> m_rowDiffCount, m_rowDiffOffset;
 };
 
 } // namespace sim

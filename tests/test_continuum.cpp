@@ -153,17 +153,16 @@ void parallelPressureIslands() {
         // Include atmosphere around both pools: missing neighbors must read
         // zero pressure, never the first unknown in a compact island buffer.
         for (int i = 0; i < W * H; ++i)
-            volume[i] = scenario < 3 || (i / W >= 20 && i / W < H - 8 && i % W > 4 && i % W < W - 5)
-                            ? 1.0f : 0.0f;
+            volume[i] = scenario < 3 || (i / W >= 20 && i / W < H - 8 && i % W > 4 && i % W < W - 5) ? 1.0f : 0.0f;
         std::vector<float> surface;
         if (scenario == 4) {
-            for (int x = 5; x < W - 5; ++x) volume[20 * W + x] = 0.7f;
+            for (int x = 5; x < W - 5; ++x)
+                volume[20 * W + x] = 0.7f;
             surface.resize(W * H);
             sim::reconstructSurface(W, H, volume, solid, surface);
         }
         for (int i = 0; i < W * H; ++i)
-            density[i] = scenario == 2 ? ((i / W / 8) % 2 ? contrast : 1.0f)
-                                      : (i % W < W / 2 ? 1.0f : contrast);
+            density[i] = scenario == 2 ? ((i / W / 8) % 2 ? contrast : 1.0f) : (i % W < W / 2 ? 1.0f : contrast);
         auto su = sourceU, sv = sourceV, pu = sourceU, pv = sourceV;
         const auto reference = serial.project(su, sv, volume, density, solid, 1.0f, true, 2000, 1e-6f, surface);
         const auto result = parallel.project(pu, pv, volume, density, solid, 1.0f, true, 2000, 1e-6f, surface);
@@ -373,9 +372,12 @@ void momentumBackendFallback() {
     std::vector<float> u((W + 1) * H), v(W * (H + 1));
     std::vector<float> nu(W * H, 0.17f);
     std::vector<uint8_t> solid(W * H, 0);
-    for (size_t i = 0; i < u.size(); ++i) u[i] = 0.3f * std::sin(float(i));
-    for (size_t i = 0; i < v.size(); ++i) v[i] = 0.2f * std::cos(float(i));
-    for (int y = 3; y < 9; ++y) solid[y * W + 8] = 1;
+    for (size_t i = 0; i < u.size(); ++i)
+        u[i] = 0.3f * std::sin(float(i));
+    for (size_t i = 0; i < v.size(); ++i)
+        v[i] = 0.2f * std::cos(float(i));
+    for (int y = 3; y < 9; ++y)
+        solid[y * W + 8] = 1;
     auto expectedU = u, expectedV = v;
     int attempts = 0;
     accelerated.setBackend([&](auto, auto, auto, auto, float, bool) {
@@ -389,8 +391,11 @@ void momentumBackendFallback() {
     }
     require(attempts == 4, "Momentum attempts the configured backend");
     bool rejected = false;
-    try { accelerated.advance(u, v, nu, solid, -1.0f, true); }
-    catch (const std::invalid_argument &) { rejected = true; }
+    try {
+        accelerated.advance(u, v, nu, solid, -1.0f, true);
+    } catch (const std::invalid_argument &) {
+        rejected = true;
+    }
     require(rejected && attempts == 4, "Invalid momentum input is rejected before acceleration");
     accelerated.setBackend({});
     accelerated.advance(u, v, nu, solid, 0.7f, true);
@@ -496,8 +501,7 @@ void liquidSettlesAsCompactPool() {
                 const float q = world.fluidAmountAt(sim::MaterialId::Water, x, y);
                 const int height = gravity == sim::GravityMode::Earth ? y : 39 - y;
                 if (height >= 32) bottom += q;
-                if (x >= 5 && x < 28 && height >= 34 && height < 36)
-                    coreDeficit += std::max(0.0f, 1.0f - q);
+                if (x >= 5 && x < 28 && height >= 34 && height < 36) coreDeficit += std::max(0.0f, 1.0f - q);
                 if (q > 0.9f) compact += q;
                 moment += height * q;
             }
@@ -715,8 +719,9 @@ void liquidWorkspaceReuse() {
             for (auto id : {sim::MaterialId::Water, sim::MaterialId::Oil}) {
                 require(std::equal(reused.field(id).begin(), reused.field(id).end(), fresh.field(id).begin()),
                         "Moving liquid regions do not read stale workspace concentrations");
-                require(std::equal(reused.heatField(id).begin(), reused.heatField(id).end(), fresh.heatField(id).begin()),
-                        "Reused liquid workspace preserves thermal moments");
+                require(
+                    std::equal(reused.heatField(id).begin(), reused.heatField(id).end(), fresh.heatField(id).begin()),
+                    "Reused liquid workspace preserves thermal moments");
                 require(std::equal(reused.ageField(id).begin(), reused.ageField(id).end(), fresh.ageField(id).begin()),
                         "Reused liquid workspace preserves age moments");
             }
@@ -735,9 +740,11 @@ void microscopicCapacityCorrection() {
             liquid.setState(sim::MaterialId::Oil, x, y, 0.25f, 320.0f, 20.0f);
         }
     for (int y = 0; y < H; ++y)
-        for (int x = 1; x < W; ++x) u[y * (W + 1) + x] = x % 4 < 2 ? 1.5e-5f : -1.5e-5f;
+        for (int x = 1; x < W; ++x)
+            u[y * (W + 1) + x] = x % 4 < 2 ? 1.5e-5f : -1.5e-5f;
     for (int y = 1; y < H; ++y)
-        for (int x = 0; x < W; ++x) v[y * W + x] = y % 4 < 2 ? 1.5e-5f : -1.5e-5f;
+        for (int x = 0; x < W; ++x)
+            v[y * W + x] = y % 4 < 2 ? 1.5e-5f : -1.5e-5f;
     // No proposed vacancy reaches 1e-4, but converging flows exceed the
     // capacity tolerance. The fine correction must use these tiny vacancies.
     liquid.advectLiquids(u, v, solid, 1.0f, true);
@@ -902,9 +909,11 @@ void rotatingLiquidAccuracy() {
         const double center = (W - 1) * 0.5, cx = center + 0.18 * W, cy = center, radius = 0.12 * W;
         constexpr float omega = 0.02f;
         for (int y = 0; y < H; ++y)
-            for (int x = 0; x <= W; ++x) u[y * (W + 1) + x] = -omega * (y - center);
+            for (int x = 0; x <= W; ++x)
+                u[y * (W + 1) + x] = -omega * (y - center);
         for (int y = 0; y <= H; ++y)
-            for (int x = 0; x < W; ++x) v[y * W + x] = omega * (x - center);
+            for (int x = 0; x < W; ++x)
+                v[y * W + x] = omega * (x - center);
         for (int y = 0; y < H; ++y)
             for (int x = 0; x < W; ++x) {
                 int inside = 0;
@@ -958,8 +967,10 @@ void rotatingLiquidAccuracy() {
         require(relativeError < (W == 64 ? 0.02 : 0.01), "Full rotation preserves the liquid interface");
         require(std::hypot(momentX / finalMass - cx, momentY / finalMass - cy) < W * 0.002,
                 "Full rotation returns the liquid centroid");
-        if (W == 64) coarseError = relativeError;
-        else require(relativeError < coarseError * 0.75, "Rotating interface improves under grid refinement");
+        if (W == 64)
+            coarseError = relativeError;
+        else
+            require(relativeError < coarseError * 0.75, "Rotating interface improves under grid refinement");
     }
 }
 
@@ -1029,6 +1040,138 @@ void normalResolutionPresets(int ticks = 60) {
         require(maxLiquid < 1.02f, "Normal-resolution liquid does not compress beyond numerical tolerance");
     }
 }
+void auditAndCacheConsistency() {
+    // 1. Verify parallel reconstructSurface matches serial bit-for-bit.
+    {
+        constexpr int W = 48, H = 48;
+        sim::ThreadPool pool(4);
+        std::vector<float> volume(W * H, 0.0f), phiSerial(W * H), phiParallel(W * H);
+        std::vector<uint8_t> solid(W * H, 0);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                if (x == 0 || y == 0 || x == W - 1 || y == H - 1) {
+                    solid[y * W + x] = 1;
+                    continue;
+                }
+                const float r = std::hypot(x - 24.0f, y - 24.0f);
+                if (r < 9.0f)
+                    volume[y * W + x] = 1.0f;
+                else if (r < 11.0f)
+                    volume[y * W + x] = std::clamp((11.0f - r) * 0.5f, 0.0f, 1.0f);
+            }
+        sim::reconstructSurface(W, H, volume, solid, phiSerial);
+        sim::reconstructSurface(W, H, volume, solid, phiParallel, &pool);
+        require(phiSerial == phiParallel, "Parallel reconstructSurface matches serial bit-for-bit");
+    }
+
+    // 2. Verify parallel ContinuumMomentum matches serial bit-for-bit.
+    {
+        constexpr int W = 40, H = 32;
+        sim::ThreadPool pool(4);
+        sim::ContinuumMomentum serial(W, H), parallel(W, H, &pool);
+        std::vector<float> su((W + 1) * H), sv(W * (H + 1)), nu(W * H);
+        std::vector<uint8_t> solid(W * H, 0);
+        for (size_t i = 0; i < su.size(); ++i)
+            su[i] = 0.25f * std::sin(static_cast<float>(i) * 0.13f);
+        for (size_t i = 0; i < sv.size(); ++i)
+            sv[i] = 0.20f * std::cos(static_cast<float>(i) * 0.17f);
+        for (int i = 0; i < W * H; ++i)
+            nu[i] = 0.05f + 0.10f * (i % 3 == 0);
+        for (int y = 8; y < 24; ++y)
+            solid[y * W + 20] = 1;
+        auto pu = su, pv = sv;
+        serial.advance(su, sv, nu, solid, 0.8f, true);
+        parallel.advance(pu, pv, nu, solid, 0.8f, true);
+        require(su == pu && sv == pv, "Parallel ContinuumMomentum matches serial bit-for-bit");
+    }
+
+    // 3. Verify parallel diffuseGases matches serial bit-for-bit.
+    {
+        constexpr int W = 32, H = 32;
+        sim::ThreadPool pool(4);
+        sim::ContinuumTransport serial(W, H), parallel(W, H, &pool);
+        std::vector<uint8_t> solid(W * H, 0);
+        for (int y = 6; y < 26; ++y)
+            solid[y * W + 16] = 1;
+        for (auto *t : {&serial, &parallel}) {
+            t->setState(sim::MaterialId::Smoke, 12, 14, 0.7f, 450.0f, 120.0f);
+            t->setState(sim::MaterialId::Steam, 13, 15, 0.5f, 380.0f, 90.0f);
+            t->setState(sim::MaterialId::Air, 12, 14, 0.3f, 300.0f, 0.0f);
+            for (int step = 0; step < 5; ++step)
+                t->diffuseGases(solid, 1.0f);
+        }
+        for (auto id : {sim::MaterialId::Smoke, sim::MaterialId::Steam, sim::MaterialId::Air}) {
+            require(std::equal(serial.field(id).begin(), serial.field(id).end(), parallel.field(id).begin()),
+                    "Parallel diffuseGases amount matches serial bit-for-bit");
+            require(
+                std::equal(serial.heatField(id).begin(), serial.heatField(id).end(), parallel.heatField(id).begin()),
+                "Parallel diffuseGases heat matches serial bit-for-bit");
+            require(std::equal(serial.ageField(id).begin(), serial.ageField(id).end(), parallel.ageField(id).begin()),
+                    "Parallel diffuseGases age matches serial bit-for-bit");
+        }
+    }
+
+    // 4. Verify cached O(1) fluidVisualAt matches Beer-Lambert optical formula across mutations.
+    {
+        sim::SimWorld world(24, 24, 4);
+        world.setFluidStateAt(sim::MaterialId::Water, 10, 10, 0.45f, 300.0f);
+        world.setFluidStateAt(sim::MaterialId::Oil, 10, 10, 0.25f, 310.0f);
+        world.setFluidStateAt(sim::MaterialId::Smoke, 10, 10, 0.30f, 340.0f);
+        auto checkCell = [&](int x, int y) {
+            float weight = 0.0f, liquid = 0.0f, gas = 0.0f;
+            std::array<float, 4> expected{};
+            for (const auto &mat : sim::getAllMaterials()) {
+                if (!sim::ContinuumTransport::isSpecies(mat.id)) continue;
+                const float q = world.fluidAmountAt(mat.id, x, y);
+                if (q == 0.0f) continue;
+                const bool isLiq = mat.phase == sim::PhaseState::Liquid;
+                if (isLiq)
+                    liquid += q;
+                else
+                    gas += q;
+                const float opt = q * (isLiq ? 1.0f : 0.6f);
+                weight += opt;
+                expected[0] += opt * mat.baseR / 255.0f;
+                expected[1] += opt * mat.baseG / 255.0f;
+                expected[2] += opt * mat.baseB / 255.0f;
+            }
+            expected[3] = 1.0f - (1.0f - std::clamp(liquid, 0.0f, 1.0f)) * std::exp(-gas * 0.65f);
+            if (weight > 0.0f)
+                for (int c = 0; c < 3; ++c)
+                    expected[c] *= expected[3] / weight;
+            const auto actual = world.fluidVisualAt(x, y);
+            for (int c = 0; c < 4; ++c)
+                require(std::abs(actual[c] - expected[c]) < 1e-6f, "Cached fluidVisualAt matches Beer-Lambert optics");
+        };
+        checkCell(10, 10);
+        world.step();
+        for (int y = 8; y <= 12; ++y)
+            for (int x = 8; x <= 12; ++x)
+                checkCell(x, y);
+        world.setCell(10, 10, sim::MaterialId::Air);
+        checkCell(10, 10);
+    }
+
+    // 5. Verify RadialCenter and ZeroG modes preserve finite bounded liquid & divergence.
+    for (auto gMode : {sim::GravityMode::ZeroG, sim::GravityMode::RadialCenter}) {
+        sim::SimWorld world(32, 32, 4);
+        world.setGravityMode(gMode);
+        for (int y = 12; y < 20; ++y)
+            for (int x = 12; x < 20; ++x)
+                world.setCell(x, y, (x + y) % 2 ? sim::MaterialId::Water : sim::MaterialId::Oil);
+        world.enableContinuum();
+        const double initW = world.fluidAmount(sim::MaterialId::Water);
+        const double initO = world.fluidAmount(sim::MaterialId::Oil);
+        for (int t = 0; t < 20; ++t) {
+            world.step();
+            require(world.stats().continuumPressureConverged && world.stats().continuumDivergence < 1e-4,
+                    "Gravity mode pressure converges");
+        }
+        require(std::abs(world.fluidAmount(sim::MaterialId::Water) - initW) < 1e-4 &&
+                    std::abs(world.fluidAmount(sim::MaterialId::Oil) - initO) < 1e-4,
+                "Gravity mode conserves mixed liquid mass");
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1077,6 +1220,7 @@ int main(int argc, char **argv) {
         liquidWorkspaceReuse();
         thermalSmokePlume();
         vortexTransport();
+        auditAndCacheConsistency();
         std::cout << "Continuum: fractional advection, mixtures, mass, walls and boundaries passed\n";
         return 0;
     } catch (const std::exception &error) {

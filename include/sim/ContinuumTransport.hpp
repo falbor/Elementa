@@ -4,6 +4,7 @@
 
 #include "sim/ThreadPool.hpp"
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <vector>
@@ -46,6 +47,15 @@ public:
     std::span<const float> heatField(MaterialId species) const { return m_heat[checkedSpecies(species)]; }
     std::span<const float> ageField(MaterialId species) const { return m_age[checkedSpecies(species)]; }
 
+    uint32_t activeSpeciesMask() const noexcept { return m_activeMask; }
+    std::array<float, 4> visualAt(int x, int y) const;
+    std::span<const std::array<float, 4>> visualField() const noexcept { return m_visual; }
+    void refreshVisual();
+
+    // Persistent staggered gas velocity scratch buffers (avoids per-tick heap allocations).
+    std::vector<float> &gasScratchU() noexcept { return m_gasU; }
+    std::vector<float> &gasScratchV() noexcept { return m_gasV; }
+
     // u: H*(W+1) vertical faces, v: (H+1)*W horizontal faces.
     // Solid cells have zero face flux, including sealed diagonal corners.
     // Closed borders have zero flux; open borders allow outflow, never inflow.
@@ -57,6 +67,8 @@ public:
 private:
     int m_width, m_height;
     ThreadPool *m_pool;
+    uint32_t m_activeMask = 0;
+    uint32_t m_hasAgeMask = 0;
     struct Weights {
         float keep, left, right, up, down;
     };
@@ -64,17 +76,23 @@ private:
     std::array<std::vector<float>, kMaterialCount> m_amount;
     std::array<std::vector<float>, kMaterialCount> m_heat, m_age;
     std::vector<float> m_next, m_nextHeat, m_nextAge;
+    std::vector<std::array<float, 4>> m_visual;
+    std::vector<float> m_gasU, m_gasV;
     struct LiquidFlux {
         int source, target;
         double amount;
     };
     struct LiquidWorkspace {
         std::vector<LiquidFlux> fluxes;
+        std::vector<std::vector<LiquidFlux>> rowFluxesX, rowFluxesY;
+        std::vector<int> rowXOffset, rowYOffset;
         std::vector<float> fill;
         std::vector<double> interfaceOffset, outgoing, outgoingFraction, transferFraction;
-        std::vector<int> incomingHead, nextFlux, outHead, nextOut, parent, root, search, touched;
+        std::vector<int> incomingHead, nextFlux, outHead, nextOut, parent, root, search, touched, pending;
+        std::vector<float> gathered;
         std::vector<uint8_t> marked;
     } m_liquid;
+    void updateVisualCell(size_t i) noexcept;
     size_t checkedSpecies(MaterialId species) const;
     size_t checkedCell(int x, int y) const;
 };

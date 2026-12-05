@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sim/ThreadPool.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -10,7 +12,7 @@ namespace sim {
 // Reconstruct a signed distance near the volume-fraction interface. Negative
 // values mark pressure sample centers inside liquid; quantities are untouched.
 void reconstructSurface(int width, int height, std::span<const float> volume, std::span<const uint8_t> solid,
-                        std::span<float> distance);
+                        std::span<float> distance, ThreadPool *pool = nullptr);
 
 // Area of the part of a centered rectangle satisfying nx*x+ny*y >= offset.
 // The convolution of two uniform distributions gives an exact quadratic /

@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 
 namespace sim {
 
@@ -231,33 +232,43 @@ inline void estimateNormalAndAO(const uint8_t *mat, int x, int y, int W, int H, 
 
 // Dual-ray cone march toward upper-left sun for smooth zero-noise soft shadows
 inline float computeSunShadow(const uint8_t *mat, int x, int y, int W, int H, bool startIsSolid) noexcept {
-    constexpr std::array<float, 9> kStepDist = {1.2f, 2.5f, 4.2f, 6.4f, 9.2f, 12.6f, 16.8f, 21.8f, 28.0f};
-    constexpr float kRayDir[2][2] = {{-0.44f, -0.898f}, {-0.62f, -0.785f}};
+    constexpr int kRayOffX[2][9] = {{-1, -1, -2, -3, -4, -6, -7, -10, -12}, {-1, -2, -3, -4, -6, -8, -10, -14, -17}};
+    constexpr int kRayOffY[2][9] = {{-1, -2, -4, -6, -8, -11, -15, -20, -25}, {-1, -2, -3, -5, -7, -10, -13, -17, -22}};
+    constexpr std::array<float, 256> kShadowOpacityLut = []() {
+        std::array<float, 256> lut{};
+        for (size_t id = 0; id < kMaterialCount; ++id)
+            lut[id] = kMaterialOpticsTable[id].shadowOpacity;
+        return lut;
+    }();
+    constexpr std::array<uint8_t, 256> kIsSolidLut = []() {
+        std::array<uint8_t, 256> lut{};
+        for (size_t id = 0; id < kMaterialCount; ++id)
+            lut[id] = kMaterialTable[id].isSolidObstacle() ? 1u : 0u;
+        return lut;
+    }();
 
-    const bool topExposed = (y > 0) && !getMaterial(fromIdx(mat[(y - 1) * W + x])).isSolidObstacle();
+    const bool topExposed = (y > 0) && !kIsSolidLut[mat[(y - 1) * W + x]];
     const bool initOpen = !startIsSolid || topExposed;
 
     float totalTrans = 0.0f;
     for (int r = 0; r < 2; ++r) {
-        const float rx = kRayDir[r][0];
-        const float ry = kRayDir[r][1];
         float trans = 1.0f;
         bool seenOpen = initOpen;
 
-        for (float d : kStepDist) {
-            const int sx = static_cast<int>(std::floor(static_cast<float>(x) + rx * d + 0.5f));
-            const int sy = static_cast<int>(std::floor(static_cast<float>(y) + ry * d + 0.5f));
+        for (int k = 0; k < 9; ++k) {
+            const int sx = x + kRayOffX[r][k];
+            const int sy = y + kRayOffY[r][k];
             if (sx < 0 || sx >= W || sy < 0 || sy >= H) {
                 break; // Exited to open sky
             }
-            const MaterialId hm = fromIdx(mat[sy * W + sx]);
+            const uint8_t hm = mat[sy * W + sx];
             if (!seenOpen) {
-                if (!getMaterial(hm).isSolidObstacle()) {
+                if (!kIsSolidLut[hm]) {
                     seenOpen = true;
                 }
                 continue;
             }
-            const float sop = getMaterialOptics(hm).shadowOpacity;
+            const float sop = kShadowOpacityLut[hm];
             if (sop > 0.005f) {
                 trans *= std::max(0.0f, 1.0f - sop);
                 if (trans < 0.04f) {
@@ -990,8 +1001,8 @@ inline void shadePhysicalMaterial(MaterialId mat, const MaterialProps &props, co
         float airBgR = 0.0f, airBgG = 0.0f, airBgB = 0.0f;
         computeAirLightBackdrop(x, y, W, H, sunVis, lr, lg, lb, airBgR, airBgG, airBgB);
 
-        const float cloud = 0.5f + 0.5f * fastWave(fx * 0.035f - tPhase * 0.20f) *
-                                       fastWave(fy * 0.035f + tPhase * 0.15f);
+        const float cloud =
+            0.5f + 0.5f * fastWave(fx * 0.035f - tPhase * 0.20f) * fastWave(fy * 0.035f + tPhase * 0.15f);
         const float gasLitR = 0.52f + 0.36f * sunVis + lr * 0.85f;
         const float gasLitG = 0.52f + 0.36f * sunVis + lg * 0.85f;
         const float gasLitB = 0.56f + 0.36f * sunVis + lb * 0.85f;
@@ -1097,6 +1108,7 @@ void SimWorld::render(ViewMode mode) {
     const float *__restrict lightGPtr = m_lightG.data();
     const float *__restrict lightBPtr = m_lightB.data();
     uint32_t *__restrict fbPtr = m_framebuffer.data();
+    const std::array<float, 4> *__restrict fluidVisPtr = m_continuum ? m_continuum->visualField().data() : nullptr;
 
     static const float kLogMinT = std::log(180.0f);
     static const float kInvLogSpanT = 1.0f / (std::log(3200.0f) - kLogMinT);
@@ -1118,13 +1130,19 @@ void SimWorld::render(ViewMode mode) {
                     float bbScale = 1.0f;
                     float chargeScale = 1.0f;
 
-                    if (m_continuum && (mat == MaterialId::Air || ContinuumTransport::isSpecies(mat))) {
-                        const auto fluid = fluidVisualAt(x, y);
+                    if (fluidVisPtr && (mat == MaterialId::Air || ContinuumTransport::isSpecies(mat))) {
+                        const auto &fluid = fluidVisPtr[i];
                         const float sunVis = computeSunShadow(matPtr, x, y, W, H, false);
                         computeAirLightBackdrop(x, y, W, H, sunVis, lr, lg, lb, r, g, b);
-                        r = r * (1.0f - fluid[3]) + fluid[0] * 255.0f * (0.78f + 0.16f * sunVis + lr * 0.3f);
-                        g = g * (1.0f - fluid[3]) + fluid[1] * 255.0f * (0.78f + 0.16f * sunVis + lg * 0.3f);
-                        b = b * (1.0f - fluid[3]) + fluid[2] * 255.0f * (0.78f + 0.16f * sunVis + lb * 0.3f);
+                        if (fluid[3] > 0.0f) {
+                            const float invA = 1.0f - fluid[3];
+                            const float shadeR = 255.0f * (0.78f + 0.16f * sunVis + lr * 0.3f);
+                            const float shadeG = 255.0f * (0.78f + 0.16f * sunVis + lg * 0.3f);
+                            const float shadeB = 255.0f * (0.78f + 0.16f * sunVis + lb * 0.3f);
+                            r = r * invA + fluid[0] * shadeR;
+                            g = g * invA + fluid[1] * shadeG;
+                            b = b * invA + fluid[2] * shadeB;
+                        }
                     } else if (mat == MaterialId::Air) {
                         const float sunVis = computeSunShadow(matPtr, x, y, W, H, false);
                         computeAirLightBackdrop(x, y, W, H, sunVis, lr, lg, lb, r, g, b);
@@ -1288,17 +1306,65 @@ void SimWorld::render(ViewMode mode) {
 
     if (mode == ViewMode::Physical) {
         // Reconstruct a continuous fluid image without changing simulation cells.
-        const auto source = m_framebuffer;
-        auto medium = [&](int x, int y) {
-            const auto phase = getMaterial(fromIdx(matPtr[y * W + x])).phase;
-            return phase == PhaseState::Liquid || phase == PhaseState::EmptyGas;
-        };
+        thread_local std::vector<uint32_t> source;
+        if (source.size() != static_cast<size_t>(m_count)) source.resize(static_cast<size_t>(m_count));
+        uint32_t *__restrict srcPtr = source.data();
         m_pool.parallelFor(0, H, [&](int y0, int y1) {
+            const size_t offset = static_cast<size_t>(y0) * W;
+            const size_t count = static_cast<size_t>(y1 - y0) * W;
+            std::memcpy(srcPtr + offset, fbPtr + offset, count * sizeof(uint32_t));
+        });
+
+        constexpr std::array<uint8_t, 256> kIsMediumLut = []() {
+            std::array<uint8_t, 256> lut{};
+            for (size_t id = 0; id < kMaterialCount; ++id) {
+                const auto phase = kMaterialTable[id].phase;
+                lut[id] = (phase == PhaseState::Liquid || phase == PhaseState::EmptyGas) ? 1u : 0u;
+            }
+            return lut;
+        }();
+        auto medium = [&](int x, int y) noexcept -> bool { return kIsMediumLut[matPtr[y * W + x]] != 0; };
+
+        m_pool.parallelFor(0, H, [&](int y0, int y1) {
+            constexpr uint32_t kIntWeights[5] = {1u, 4u, 6u, 4u, 1u};
+            constexpr float kFloatWeights[5] = {1.0f, 4.0f, 6.0f, 4.0f, 1.0f};
             for (int y = y0; y < y1; ++y) {
+                const int row = y * W;
+                const bool interiorY = (y >= 2 && y + 2 < H);
                 for (int x = 0; x < W; ++x) {
                     if (!medium(x, y)) continue;
+                    if (interiorY && x >= 2 && x + 2 < W) {
+                        uint8_t allMed = 1u;
+                        for (int dy = -2; dy <= 2 && allMed; ++dy) {
+                            const uint8_t *mRow = matPtr + (y + dy) * W + x;
+                            allMed &= kIsMediumLut[mRow[-2]] & kIsMediumLut[mRow[-1]] & kIsMediumLut[mRow[0]] &
+                                      kIsMediumLut[mRow[1]] & kIsMediumLut[mRow[2]];
+                        }
+                        if (allMed) {
+                            uint32_t rSum = 0, gSum = 0, bSum = 0;
+                            for (int dy = -2; dy <= 2; ++dy) {
+                                const uint32_t wy = kIntWeights[dy + 2];
+                                const uint32_t *sRow = srcPtr + (y + dy) * W + x;
+                                uint32_t rowR = 0, rowG = 0, rowB = 0;
+                                for (int dx = -2; dx <= 2; ++dx) {
+                                    const uint32_t wx = kIntWeights[dx + 2];
+                                    const uint32_t c = sRow[dx];
+                                    rowR += ((c >> 16) & 255u) * wx;
+                                    rowG += ((c >> 8) & 255u) * wx;
+                                    rowB += (c & 255u) * wx;
+                                }
+                                rSum += rowR * wy;
+                                gSum += rowG * wy;
+                                bSum += rowB * wy;
+                            }
+                            const uint32_t cr = std::min(255u, (rSum + 128u) >> 8);
+                            const uint32_t cg = std::min(255u, (gSum + 128u) >> 8);
+                            const uint32_t cb = std::min(255u, (bSum + 128u) >> 8);
+                            fbPtr[row + x] = 0xFF000000u | (cr << 16) | (cg << 8) | cb;
+                            continue;
+                        }
+                    }
                     float r = 0.0f, g = 0.0f, b = 0.0f, total = 0.0f;
-                    constexpr float weights[] = {1.0f, 4.0f, 6.0f, 4.0f, 1.0f};
                     for (int dy = -2; dy <= 2; ++dy) {
                         for (int dx = -2; dx <= 2; ++dx) {
                             const int sx = x + dx, sy = y + dy;
@@ -1306,15 +1372,15 @@ void SimWorld::render(ViewMode mode) {
                             const int mx = x + (dx > 0 ? (dx + 1) / 2 : (dx - 1) / 2);
                             const int my = y + (dy > 0 ? (dy + 1) / 2 : (dy - 1) / 2);
                             if (!medium(mx, y) || !medium(x, my) || !medium(mx, my)) continue;
-                            const float w = weights[dx + 2] * weights[dy + 2];
-                            const uint32_t c = source[sy * W + sx];
+                            const float w = kFloatWeights[dx + 2] * kFloatWeights[dy + 2];
+                            const uint32_t c = srcPtr[sy * W + sx];
                             r += static_cast<float>((c >> 16) & 255u) * w;
                             g += static_cast<float>((c >> 8) & 255u) * w;
                             b += static_cast<float>(c & 255u) * w;
                             total += w;
                         }
                     }
-                    fbPtr[y * W + x] = packBGRAf(r / total, g / total, b / total);
+                    fbPtr[row + x] = packBGRAf(r / total, g / total, b / total);
                 }
             }
         });
