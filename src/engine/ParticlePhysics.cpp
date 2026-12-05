@@ -653,9 +653,7 @@ void SimWorld::updateParticleAt(int x, int y, uint8_t tickParity) {
                 const float vt = m_vx[curIdx] * tx + m_vy[curIdx] * ty;
                 float vnAfter = (vn < 0.0f) ? (-vn * rest) : vn;
                 if (std::abs(vnAfter) < 0.15f) vnAfter = 0.0f;
-                const float tangKeep = (props.phase == PhaseState::Energy)   ? 0.98f
-                                       : (props.phase == PhaseState::Liquid) ? 0.96f
-                                                                             : 0.96f;
+                const float tangKeep = (props.phase == PhaseState::Energy) ? 0.98f : 0.96f;
                 float vtAfter = vt * tangKeep;
                 if (m_gravityMode != GravityMode::ZeroG && vn < 0.0f) {
                     if (props.phase == PhaseState::Liquid && -vn > 1.5f) {

@@ -234,6 +234,7 @@ void SimWorld::stepFluidField() {
     });
 
     // 2. Solid-aware Semi-Lagrangian advection (+ bounded thermal advection in pure Air)
+    const bool advectAirTemp = !m_continuum;
     m_pool.parallelFor(0, H, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
             const int row = y * W;
@@ -248,6 +249,12 @@ void SimWorld::stepFluidField() {
 
                 const float vxC = clampVel(airVx[i]);
                 const float vyC = clampVel(airVy[i]);
+                if (vxC == 0.0f && vyC == 0.0f) {
+                    airVxTmp[i] = 0.0f;
+                    airVyTmp[i] = 0.0f;
+                    tempTmp[i] = temp[i];
+                    continue;
+                }
                 // 2nd-order midpoint (RK2) backtrace with exact solid-barrier ray clamping
                 float mx = 0.0f, my = 0.0f;
                 int mCellX = x, mCellY = y;
@@ -339,8 +346,8 @@ void SimWorld::stepFluidField() {
                     }
                 }
 
-                if (!m_continuum && mAny == 0 && mat[i] == airIdx && mat[i00] == airIdx && mat[i10] == airIdx && mat[i01] == airIdx &&
-                    mat[i11] == airIdx) {
+                if (advectAirTemp && mAny == 0 && mat[i] == airIdx && mat[i00] == airIdx && mat[i10] == airIdx &&
+                    mat[i01] == airIdx && mat[i11] == airIdx) {
                     const float tAdv = temp[i00] * w00 + temp[i10] * w10 + temp[i01] * w01 + temp[i11] * w11;
                     const float minT = std::min({temp[i00], temp[i10], temp[i01], temp[i11]});
                     const float maxT = std::max({temp[i00], temp[i10], temp[i01], temp[i11]});

@@ -87,6 +87,18 @@ inline constexpr auto kElecCouplingLUT = buildElecCouplingLUT();
 inline constexpr auto kJouleEdgeLUT = buildJouleEdgeLUT();
 inline constexpr auto kLightTransLUT = buildLightTransLUT();
 
+const std::array<float, kMaterialCount> &getLightTransDiagLUT() noexcept {
+    static const auto lut = []() {
+        std::array<float, kMaterialCount> res{};
+        for (size_t i = 0; i < kMaterialCount; ++i) {
+            const float tr = kLightTransLUT[i];
+            res[i] = 0.91f * tr * std::sqrt(tr);
+        }
+        return res;
+    }();
+    return lut;
+}
+
 inline uint8_t safeMatIdx(uint8_t raw) noexcept {
     return (raw < kMaterialCount) ? raw : 0u;
 }
@@ -97,13 +109,18 @@ void SimWorld::stepThermoElectric() {
     const int W = m_width;
     const int H = m_height;
     const float ambT = m_ambientTempK;
+    const float radFloor = std::max(750.0f, ambT);
     const bool openBounds = (m_boundaryMode == BoundaryMode::Open);
+    const bool useCont = static_cast<bool>(m_continuum);
 
     const uint8_t *__restrict mat = m_mat.data();
     const uint8_t lavaIdx = toIdx(MaterialId::Lava);
     const uint8_t plasmaIdx = toIdx(MaterialId::Plasma);
     const uint8_t batteryIdx = toIdx(MaterialId::Battery);
-    if (m_continuum) refreshContinuumThermalProperties();
+    if (useCont) refreshContinuumThermalProperties();
+
+    const float *__restrict contCap = m_contCapacity.data();
+    const float *__restrict contCond = m_contConductivity.data();
 
     // 1. Symmetric energy-conserving Fourier thermal conduction (2 sub-steps for crisp metal conductivity)
     for (int sub = 0; sub < 2; ++sub) {
@@ -112,31 +129,83 @@ void SimWorld::stepThermoElectric() {
         const bool lastSub = (sub == 1);
 
         m_pool.parallelFor(0, H, [&](int y0, int y1) {
+            auto contCoupling = [](float ka, float ca, float kb, float cb) noexcept -> float {
+                const float harmonicK = 2.0f * ka * kb / (ka + kb + 1e-6f);
+                return std::min(0.45f * harmonicK, 0.20f * std::min(ca, cb));
+            };
+
             for (int y = y0; y < y1; ++y) {
                 const int row = y * W;
-                if (m_continuum) {
-                    for (int x = 0; x < W; ++x) {
-                        const int i = row + x;
-                        const float Ta = tempIn[i], ca = m_contCapacity[i], ka = m_contConductivity[i];
-                        float flux = 0.0f;
-                        auto edge = [&](int j) {
-                            const float kb = m_contConductivity[j];
-                            const float harmonicK = 2.0f * ka * kb / (ka + kb + 1e-6f);
-                            const float coupling = std::min(0.45f * harmonicK, 0.20f * std::min(ca, m_contCapacity[j]));
-                            flux += coupling * (tempIn[j] - Ta);
-                        };
-                        if (x > 0) edge(i - 1);
-                        if (x + 1 < W) edge(i + 1);
-                        if (y > 0) edge(i - W);
-                        if (y + 1 < H) edge(i + W);
-                        float next = Ta + flux / ca;
-                        if (lastSub) {
-                            if (next > 750.0f && mat[i] != lavaIdx && mat[i] != plasmaIdx)
-                                next -= 0.0022f * (next - 750.0f);
-                            if (openBounds && (x == 0 || y == 0 || x == W - 1 || y == H - 1))
-                                next += 0.12f * (ambT - next);
+                if (useCont) {
+                    if (y > 0 && y < H - 1 && !openBounds && W >= 2) {
+                        // Left border x = 0
+                        {
+                            const int i = row;
+                            const float Ta = tempIn[i], ca = contCap[i], ka = contCond[i];
+                            float flux = contCoupling(ka, ca, contCond[i + 1], contCap[i + 1]) * (tempIn[i + 1] - Ta) +
+                                         contCoupling(ka, ca, contCond[i - W], contCap[i - W]) * (tempIn[i - W] - Ta) +
+                                         contCoupling(ka, ca, contCond[i + W], contCap[i + W]) * (tempIn[i + W] - Ta);
+                            float next = Ta + flux / ca;
+                            if (lastSub && next > radFloor && mat[i] != lavaIdx && mat[i] != plasmaIdx) {
+                                const float excess = next - radFloor;
+                                next -= std::min(excess, 0.0022f * excess);
+                            }
+                            tempOut[i] = std::isfinite(next) ? std::clamp(next, 1.0f, 8000.0f) : Ta;
                         }
-                        tempOut[i] = std::isfinite(next) ? std::clamp(next, 1.0f, 8000.0f) : Ta;
+                        // Fast interior loop: zero bounds checks
+                        for (int x = 1; x < W - 1; ++x) {
+                            const int i = row + x;
+                            const float Ta = tempIn[i], ca = contCap[i], ka = contCond[i];
+                            const float flux =
+                                contCoupling(ka, ca, contCond[i - 1], contCap[i - 1]) * (tempIn[i - 1] - Ta) +
+                                contCoupling(ka, ca, contCond[i + 1], contCap[i + 1]) * (tempIn[i + 1] - Ta) +
+                                contCoupling(ka, ca, contCond[i - W], contCap[i - W]) * (tempIn[i - W] - Ta) +
+                                contCoupling(ka, ca, contCond[i + W], contCap[i + W]) * (tempIn[i + W] - Ta);
+                            float next = Ta + flux / ca;
+                            if (lastSub && next > radFloor && mat[i] != lavaIdx && mat[i] != plasmaIdx) {
+                                const float excess = next - radFloor;
+                                next -= std::min(excess, 0.0022f * excess);
+                            }
+                            tempOut[i] = std::isfinite(next) ? std::clamp(next, 1.0f, 8000.0f) : Ta;
+                        }
+                        // Right border x = W - 1
+                        {
+                            const int i = row + W - 1;
+                            const float Ta = tempIn[i], ca = contCap[i], ka = contCond[i];
+                            float flux = contCoupling(ka, ca, contCond[i - 1], contCap[i - 1]) * (tempIn[i - 1] - Ta) +
+                                         contCoupling(ka, ca, contCond[i - W], contCap[i - W]) * (tempIn[i - W] - Ta) +
+                                         contCoupling(ka, ca, contCond[i + W], contCap[i + W]) * (tempIn[i + W] - Ta);
+                            float next = Ta + flux / ca;
+                            if (lastSub && next > radFloor && mat[i] != lavaIdx && mat[i] != plasmaIdx) {
+                                const float excess = next - radFloor;
+                                next -= std::min(excess, 0.0022f * excess);
+                            }
+                            tempOut[i] = std::isfinite(next) ? std::clamp(next, 1.0f, 8000.0f) : Ta;
+                        }
+                    } else {
+                        for (int x = 0; x < W; ++x) {
+                            const int i = row + x;
+                            const float Ta = tempIn[i], ca = contCap[i], ka = contCond[i];
+                            float flux = 0.0f;
+                            if (x > 0)
+                                flux += contCoupling(ka, ca, contCond[i - 1], contCap[i - 1]) * (tempIn[i - 1] - Ta);
+                            if (x + 1 < W)
+                                flux += contCoupling(ka, ca, contCond[i + 1], contCap[i + 1]) * (tempIn[i + 1] - Ta);
+                            if (y > 0)
+                                flux += contCoupling(ka, ca, contCond[i - W], contCap[i - W]) * (tempIn[i - W] - Ta);
+                            if (y + 1 < H)
+                                flux += contCoupling(ka, ca, contCond[i + W], contCap[i + W]) * (tempIn[i + W] - Ta);
+                            float next = Ta + flux / ca;
+                            if (lastSub) {
+                                if (next > radFloor && mat[i] != lavaIdx && mat[i] != plasmaIdx) {
+                                    const float excess = next - radFloor;
+                                    next -= std::min(excess, 0.0022f * excess);
+                                }
+                                if (openBounds && (x == 0 || y == 0 || x == W - 1 || y == H - 1))
+                                    next += 0.12f * (ambT - next);
+                            }
+                            tempOut[i] = std::isfinite(next) ? std::clamp(next, 1.0f, 8000.0f) : Ta;
+                        }
                     }
                     continue;
                 }
@@ -155,8 +224,8 @@ void SimWorld::stepThermoElectric() {
                         if (x < W - 1) netFlux += kRow[safeMatIdx(mat[i + 1])] * (tempIn[i + 1] - Ta);
 
                         float newT = Ta + netFlux / ca;
-                        if (lastSub && newT > 750.0f && mA != lavaIdx && mA != plasmaIdx) {
-                            const float excess = newT - 750.0f;
+                        if (lastSub && newT > radFloor && mA != lavaIdx && mA != plasmaIdx) {
+                            const float excess = newT - radFloor;
                             newT -= std::min(excess, 0.0022f * excess);
                         }
                         tempOut[i] = std::isfinite(newT) ? std::clamp(newT, 1.0f, 8000.0f) : Ta;
@@ -177,8 +246,8 @@ void SimWorld::stepThermoElectric() {
 
                         float newT = Ta + netFlux / ca;
                         if (lastSub) {
-                            if (newT > 750.0f && mA != lavaIdx && mA != plasmaIdx) {
-                                const float excess = newT - 750.0f;
+                            if (newT > radFloor && mA != lavaIdx && mA != plasmaIdx) {
+                                const float excess = newT - radFloor;
                                 newT -= std::min(excess, 0.0022f * excess);
                             }
                             if (openBounds && (x == 0 || x == W - 1 || y == 0 || y == H - 1)) {
@@ -201,14 +270,7 @@ void SimWorld::stepThermoElectric() {
     float *__restrict charge = m_charge.data();
     float *__restrict chargeTmp = m_chargeTmp.data();
     float *__restrict tempK = m_tempK.data();
-
-    uint8_t stackRowFlags[2048];
-    std::vector<uint8_t> heapRowFlags;
-    uint8_t *rowFlags = stackRowFlags;
-    if (H > 2048) {
-        heapRowFlags.resize(static_cast<size_t>(H));
-        rowFlags = heapRowFlags.data();
-    }
+    uint8_t *__restrict rowFlags = m_rowFlags.data();
 
     // Initialize fixed sources, snapshot RHS q^n into m_chargeTmp, and record per-row conductor/charge flags
     m_pool.parallelFor(0, H, [&](int y0, int y1) {
@@ -395,10 +457,10 @@ void SimWorld::stepThermoElectric() {
                 jouleHeat += 18.0f * (1.0f - 0.65f * ecA) * dqSelf * dqSelf;
 
                 if (jouleHeat > 0.0005f) {
-                    const float nextT = tempK[i] + jouleHeat / (m_continuum ? m_contCapacity[i] : kHeatCapLUT[mA]);
+                    const float cap = useCont ? contCap[i] : kHeatCapLUT[mA];
+                    const float nextT = tempK[i] + jouleHeat / cap;
                     tempK[i] = std::isfinite(nextT) ? std::clamp(nextT, 1.0f, 8000.0f) : tempK[i];
                 }
-
             }
         }
     });
@@ -484,6 +546,7 @@ void SimWorld::stepLighting() {
     constexpr int kLightIters = 5;
     constexpr float kDiagW = 0.70710678f;
     constexpr float kInvFullW = 1.0f / (4.0f + 4.0f * kDiagW);
+    const auto &lightTransDiagLUT = getLightTransDiagLUT();
 
     for (int iter = 0; iter < kLightIters; ++iter) {
         const float *__restrict inR = m_lightR.data();
@@ -499,8 +562,9 @@ void SimWorld::stepLighting() {
                 if (y > 0 && y < H - 1) {
                     for (int x = 1; x < W - 1; ++x) {
                         const int i = row + x;
-                        const float tr = kLightTransLUT[safeMatIdx(mat[i])];
-                        const float trDiag = 0.91f * tr * std::sqrt(tr);
+                        const uint8_t mIdx = safeMatIdx(mat[i]);
+                        const float tr = kLightTransLUT[mIdx];
+                        const float trDiag = lightTransDiagLUT[mIdx];
 
                         const float cR = inR[i];
                         const float cG = inG[i];
@@ -545,8 +609,9 @@ void SimWorld::stepLighting() {
                     // Left and right edge pixels of interior rows
                     for (int bx : {0, W - 1}) {
                         const int i = row + bx;
-                        const float tr = kLightTransLUT[safeMatIdx(mat[i])];
-                        const float trDiag = 0.91f * tr * std::sqrt(tr);
+                        const uint8_t mIdx = safeMatIdx(mat[i]);
+                        const float tr = kLightTransLUT[mIdx];
+                        const float trDiag = lightTransDiagLUT[mIdx];
 
                         float maxR = inR[i], maxG = inG[i], maxB = inB[i];
                         float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f;
@@ -580,8 +645,9 @@ void SimWorld::stepLighting() {
                     // Top and bottom border rows
                     for (int x = 0; x < W; ++x) {
                         const int i = row + x;
-                        const float tr = kLightTransLUT[safeMatIdx(mat[i])];
-                        const float trDiag = 0.91f * tr * std::sqrt(tr);
+                        const uint8_t mIdx = safeMatIdx(mat[i]);
+                        const float tr = kLightTransLUT[mIdx];
+                        const float trDiag = lightTransDiagLUT[mIdx];
 
                         float maxR = inR[i], maxG = inG[i], maxB = inB[i];
                         float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f;

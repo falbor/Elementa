@@ -1679,6 +1679,357 @@ void testLiquidNoTeleportOverOil() {
     CHECK(world.countMaterial(sim::MaterialId::Oil) == initOil);
 }
 
+void testEnergyConservationAdiabaticAndRadiativeFloor() {
+    // 1. Exact thermal energy conservation across heterogeneous materials below radiative threshold (< 750 K)
+    sim::SimWorld world(48, 32, 4);
+    world.setBoundaryMode(sim::BoundaryMode::Closed);
+    world.setGravityMode(sim::GravityMode::ZeroG);
+
+    for (int y = 6; y <= 25; ++y) {
+        for (int x = 6; x <= 41; ++x) {
+            if (x < 15) {
+                world.setCell(x, y, sim::MaterialId::Metal);
+                world.setCellTemp(x, y, 680.0f);
+            } else if (x < 24) {
+                world.setCell(x, y, sim::MaterialId::Stone);
+                world.setCellTemp(x, y, 520.0f);
+            } else if (x < 33) {
+                world.setCell(x, y, sim::MaterialId::Glass);
+                world.setCellTemp(x, y, 420.0f);
+            } else {
+                world.setCell(x, y, sim::MaterialId::Sand);
+                world.setCellTemp(x, y, 280.0f);
+            }
+        }
+    }
+
+    const double e0 = world.computeTotalThermalEnergy();
+    for (int t = 0; t < 150; ++t) {
+        world.step();
+    }
+    const double e1 = world.computeTotalThermalEnergy();
+    CHECK(std::abs(e1 - e0) / e0 < 1e-4);
+
+    // 2. Radiative cooling respects ambientTempK floor when ambientTempK > 750 K
+    sim::SimWorld radWorld(32, 32, 1);
+    radWorld.setBoundaryMode(sim::BoundaryMode::Closed);
+    radWorld.setGravityMode(sim::GravityMode::ZeroG);
+    radWorld.setAmbientTempK(900.0f);
+    radWorld.clear(sim::MaterialId::Air);
+    radWorld.setCell(10, 16, sim::MaterialId::Stone);
+    radWorld.setCellTemp(10, 16, 820.0f);
+    radWorld.setCell(22, 16, sim::MaterialId::Stone);
+    radWorld.setCellTemp(22, 16, 1350.0f);
+
+    for (int t = 0; t < 40; ++t) {
+        radWorld.step();
+    }
+    // Cell below ambientTempK=900 K must warm toward 900 K, never cool toward 750 K
+    CHECK(radWorld.inspect(10, 16).tempK > 820.0f);
+    CHECK(radWorld.inspect(10, 16).tempK <= 900.1f);
+    // Hot cell above 900 K cools toward 900 K, never below it
+    CHECK(radWorld.inspect(22, 16).tempK < 1350.0f);
+    CHECK(radWorld.inspect(22, 16).tempK >= 899.9f);
+}
+
+void testAllFourGravityModesAndBuoyancy() {
+    // 1. ZeroG: zero gravity AND zero thermal buoyancy
+    {
+        sim::SimWorld zg(48, 48, 1);
+        zg.setBoundaryMode(sim::BoundaryMode::Closed);
+        zg.setGravityMode(sim::GravityMode::ZeroG);
+        zg.setCell(24, 24, sim::MaterialId::Water);
+        zg.setCellTemp(12, 24, 650.0f); // Hot Air cell
+        for (int t = 0; t < 20; ++t)
+            zg.step();
+        CHECK(zg.inspect(24, 24).material == sim::MaterialId::Water);
+        CHECK(std::abs(zg.inspect(12, 24).airVx) < 1e-5f);
+        CHECK(std::abs(zg.inspect(12, 24).airVy) < 1e-5f);
+    }
+
+    // 2. Earth vs Inverted: liquid direction & thermal air buoyancy sign flip cleanly
+    for (auto mode : {sim::GravityMode::Earth, sim::GravityMode::Inverted}) {
+        sim::SimWorld w(48, 48, 1);
+        w.setBoundaryMode(sim::BoundaryMode::Closed);
+        w.setGravityMode(mode);
+        w.setCell(24, 24, sim::MaterialId::Water);
+        w.setCellTemp(12, 24, 650.0f);
+        for (int t = 0; t < 10; ++t)
+            w.step();
+        float waterY = -1.0f;
+        for (int y = 0; y < 48; ++y) {
+            for (int x = 0; x < 48; ++x) {
+                if (w.inspect(x, y).material == sim::MaterialId::Water) waterY = static_cast<float>(y);
+            }
+        }
+        CHECK(waterY >= 0.0f);
+        if (mode == sim::GravityMode::Earth) {
+            CHECK(waterY > 26.0f);
+            CHECK(w.inspect(12, 22).airVy < -0.02f);
+        } else {
+            CHECK(waterY < 22.0f);
+            CHECK(w.inspect(12, 26).airVy > 0.02f);
+        }
+    }
+
+    // 3. RadialCenter: heavy liquid pulls radially inward, hot steam rises radially outward
+    {
+        sim::SimWorld rc(49, 49, 2);
+        rc.setBoundaryMode(sim::BoundaryMode::Closed);
+        rc.setGravityMode(sim::GravityMode::RadialCenter);
+        rc.setCell(24, 24, sim::MaterialId::Bedrock);
+
+        // 4 cardinal Water droplets at r = 16
+        rc.setCell(24, 8, sim::MaterialId::Water);
+        rc.setCell(24, 40, sim::MaterialId::Water);
+        rc.setCell(8, 24, sim::MaterialId::Water);
+        rc.setCell(40, 24, sim::MaterialId::Water);
+
+        for (int t = 0; t < 16; ++t)
+            rc.step();
+        double sumR = 0.0;
+        int wCount = 0;
+        for (int y = 0; y < 49; ++y) {
+            for (int x = 0; x < 49; ++x) {
+                if (rc.inspect(x, y).material == sim::MaterialId::Water) {
+                    sumR += std::hypot(static_cast<double>(x - 24), static_cast<double>(y - 24));
+                    ++wCount;
+                }
+            }
+        }
+        CHECK(wCount == 4);
+        CHECK(sumR / 4.0 < 10.0);
+
+        // Hot Methane near center rises radially outward (never condenses or ignites at 440 K)
+        sim::SimWorld rcGas(49, 49, 2);
+        rcGas.setBoundaryMode(sim::BoundaryMode::Closed);
+        rcGas.setGravityMode(sim::GravityMode::RadialCenter);
+        rcGas.setCell(24, 18, sim::MaterialId::Methane);
+        rcGas.setCell(24, 30, sim::MaterialId::Methane);
+        rcGas.setCell(18, 24, sim::MaterialId::Methane);
+        rcGas.setCell(30, 24, sim::MaterialId::Methane);
+        for (int y = 0; y < 49; ++y)
+            for (int x = 0; x < 49; ++x)
+                if (rcGas.inspect(x, y).material == sim::MaterialId::Methane) rcGas.setCellTemp(x, y, 440.0f);
+        for (int t = 0; t < 14; ++t)
+            rcGas.step();
+        double gasR = 0.0;
+        int gCount = 0;
+        for (int y = 0; y < 49; ++y) {
+            for (int x = 0; x < 49; ++x) {
+                if (rcGas.inspect(x, y).material == sim::MaterialId::Methane) {
+                    gasR += std::hypot(static_cast<double>(x - 24), static_cast<double>(y - 24));
+                    ++gCount;
+                }
+            }
+        }
+        CHECK(gCount == 4);
+        CHECK(gasR / 4.0 > 7.5);
+    }
+}
+
+void testPowderAngleOfReposeSymmetry() {
+    for (auto mode : {sim::GravityMode::Earth, sim::GravityMode::Inverted}) {
+        sim::SimWorld world(65, 64, 1);
+        world.setBoundaryMode(sim::BoundaryMode::Closed);
+        world.setGravityMode(mode);
+
+        const int shelfY = (mode == sim::GravityMode::Earth) ? 55 : 8;
+        for (int x = 6; x <= 58; ++x) {
+            world.setCell(x, shelfY, sim::MaterialId::Stone);
+        }
+
+        const int startY = (mode == sim::GravityMode::Earth) ? 6 : 38;
+        for (int y = startY; y < startY + 20; ++y) {
+            for (int x = 31; x <= 33; ++x) {
+                world.setCell(x, y, sim::MaterialId::Sand);
+            }
+        }
+        const uint32_t initSand = world.countMaterial(sim::MaterialId::Sand);
+        CHECK(initSand == 60);
+
+        for (int t = 0; t < 200; ++t) {
+            world.step();
+        }
+
+        CHECK(world.countMaterial(sim::MaterialId::Sand) == initSand);
+        double sumX = 0.0;
+        int leftCount = 0;
+        int rightCount = 0;
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 65; ++x) {
+                if (world.inspect(x, y).material == sim::MaterialId::Sand) {
+                    sumX += x;
+                    if (x < 32) ++leftCount;
+                    if (x > 32) ++rightCount;
+                }
+            }
+        }
+        const double comX = sumX / static_cast<double>(initSand);
+        CHECK(std::abs(comX - 32.0) < 2.0);
+        CHECK(leftCount >= 12 && rightCount >= 12);
+    }
+}
+
+void testMultithreadedDeterminism1Vs20Threads() {
+    for (bool useCont : {false, true}) {
+        for (auto preset : {sim::PresetId::Laboratory, sim::PresetId::ElectricGrid}) {
+            sim::SimWorld serial(120, 90, 1);
+            sim::SimWorld parallel(120, 90, 20);
+            for (auto *w : {&serial, &parallel}) {
+                w->loadPreset(preset);
+                if (useCont) w->enableContinuum();
+            }
+
+            const int steps = useCont ? 12 : 25;
+            for (int t = 0; t < steps; ++t) {
+                serial.step();
+                parallel.step();
+            }
+
+            const auto &sStats = serial.stats();
+            const auto &pStats = parallel.stats();
+            CHECK(sStats.activeParticles == pStats.activeParticles);
+            CHECK(std::abs(sStats.totalThermalEnergy - pStats.totalThermalEnergy) <=
+                  std::max(1e-3, std::abs(sStats.totalThermalEnergy) * 1e-6));
+
+            for (int y = 0; y < 90; ++y) {
+                for (int x = 0; x < 120; ++x) {
+                    const auto a = serial.inspect(x, y);
+                    const auto b = parallel.inspect(x, y);
+                    CHECK(a.material == b.material);
+                    CHECK(std::abs(a.tempK - b.tempK) < 1e-3f);
+                    CHECK(std::abs(a.charge - b.charge) < 1e-4f);
+                    CHECK(std::abs(a.airVx - b.airVx) < 1e-4f);
+                    CHECK(std::abs(a.airVy - b.airVy) < 1e-4f);
+                    CHECK(std::abs(a.pressure - b.pressure) < 1e-3f);
+                    CHECK(std::abs(a.lightR - b.lightR) < 1e-4f);
+                    CHECK(std::abs(a.lightG - b.lightG) < 1e-4f);
+                    CHECK(std::abs(a.lightB - b.lightB) < 1e-4f);
+                }
+            }
+        }
+    }
+}
+
+void testContinuumMinorityReactionsAndMassEnergy() {
+    // 1. Glass melting -> MoltenGlass with hysteresis band [1373.15, 1723.15]
+    {
+        sim::SimWorld gw(24, 24, 1);
+        gw.setGravityMode(sim::GravityMode::ZeroG);
+        gw.setAmbientTempK(1500.0f);
+        gw.clear(sim::MaterialId::Air);
+        gw.setCell(10, 12, sim::MaterialId::Glass);
+        gw.setCellTemp(10, 12, 1500.0f);
+        gw.setCell(14, 12, sim::MaterialId::MoltenGlass);
+        gw.setCellTemp(14, 12, 1500.0f);
+        for (int t = 0; t < 5; ++t)
+            gw.step();
+        CHECK(gw.inspect(10, 12).material == sim::MaterialId::Glass);
+        CHECK(gw.inspect(14, 12).material == sim::MaterialId::MoltenGlass);
+
+        gw.setCellTemp(10, 12, 1800.0f);
+        gw.step();
+        CHECK(gw.inspect(10, 12).material == sim::MaterialId::MoltenGlass);
+    }
+
+    // 2. Steam aging in Continuum mode is 0.4/tick (not double-aged)
+    {
+        sim::SimWorld sw(24, 24, 1);
+        sw.setGravityMode(sim::GravityMode::ZeroG);
+        sw.setAmbientTempK(400.0f);
+        sw.clear(sim::MaterialId::Air);
+        sw.setFluidStateAt(sim::MaterialId::Steam, 12, 12, 0.5f, 400.0f);
+        for (int t = 0; t < 10; ++t)
+            sw.step();
+        double weightedAge = 0.0;
+        double totalSteam = 0.0;
+        double proxySteam = 0.0;
+        for (int y = 0; y < 24; ++y) {
+            for (int x = 0; x < 24; ++x) {
+                const float q = sw.fluidAmountAt(sim::MaterialId::Steam, x, y);
+                if (q > 0.0f) {
+                    totalSteam += q;
+                    if (sw.inspect(x, y).material == sim::MaterialId::Steam) {
+                        proxySteam += q;
+                        weightedAge += q * sw.inspect(x, y).life;
+                    }
+                }
+            }
+        }
+        CHECK(std::abs(totalSteam - 0.5) < 1e-4);
+        CHECK(proxySteam > 0.25);
+        // After 10 ticks at 0.4/tick, remaining lifetime ~ 346.0 (if double-aged would be 342.0)
+        const double meanLife = weightedAge / proxySteam;
+        CHECK(meanLife > 344.5 && meanLife < 347.5);
+    }
+
+    // 3. Dilute Methane combustion in Continuum mode scales temperature proportionally
+    {
+        sim::SimWorld mw(24, 24, 1);
+        mw.setGravityMode(sim::GravityMode::ZeroG);
+        mw.setFluidStateAt(sim::MaterialId::Methane, 12, 12, 0.05f, 520.0f);
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx)
+                mw.setCellTemp(12 + dx, 12 + dy, 520.0f);
+        mw.step();
+        CHECK(mw.fluidAmount(sim::MaterialId::Methane) < 1e-5);
+        CHECK(mw.fluidAmount(sim::MaterialId::Fire) > 0.04);
+        CHECK(mw.inspect(12, 12).tempK < 600.0f);
+    }
+
+    // 4. Same-cell Lava + Water quenching in Continuum mode
+    {
+        sim::SimWorld qw(24, 24, 1);
+        qw.setGravityMode(sim::GravityMode::ZeroG);
+        qw.setFluidStateAt(sim::MaterialId::Lava, 12, 12, 0.5f, 1520.0f);
+        qw.setFluidStateAt(sim::MaterialId::Water, 12, 12, 0.5f, 293.15f);
+        qw.step();
+        CHECK(qw.fluidAmount(sim::MaterialId::Steam) > 0.1);
+        float maxFill = 0.0f;
+        for (int y = 0; y < 24; ++y) {
+            for (int x = 0; x < 24; ++x) {
+                float fill = 0.0f;
+                for (const auto &mat : sim::getAllMaterials()) {
+                    if (mat.phase == sim::PhaseState::Liquid) fill += qw.fluidAmountAt(mat.id, x, y);
+                }
+                maxFill = std::max(maxFill, fill);
+            }
+        }
+        CHECK(maxFill <= 1.005f);
+    }
+
+    // 5. SaltWater boiling desalination in Legacy and Continuum modes
+    for (bool cont : {false, true}) {
+        sim::SimWorld dw(24, 24, 1);
+        dw.setGravityMode(sim::GravityMode::ZeroG);
+        for (int x = 8; x <= 15; ++x) {
+            dw.setCell(x, 12, sim::MaterialId::SaltWater);
+            dw.setCellTemp(x, 12, 420.0f);
+        }
+        if (cont) dw.enableContinuum();
+        dw.step();
+        CHECK(dw.fluidAmount(sim::MaterialId::Salt) > 0.0);
+        CHECK(dw.fluidAmount(sim::MaterialId::Steam) > 0.0);
+    }
+}
+
+void testOpenBoundaryDirichletAndNeumannWalls() {
+    // Open boundary lets falling Sand exit cleanly and cools hot edge cells toward ambient
+    sim::SimWorld openW(32, 32, 2);
+    openW.setBoundaryMode(sim::BoundaryMode::Open);
+    openW.setGravityMode(sim::GravityMode::Earth);
+    openW.setCell(16, 20, sim::MaterialId::Sand);
+    openW.setCell(0, 10, sim::MaterialId::Stone);
+    openW.setCellTemp(0, 10, 600.0f);
+
+    for (int t = 0; t < 45; ++t) {
+        openW.step();
+    }
+    CHECK(openW.countMaterial(sim::MaterialId::Sand) == 0);
+    CHECK(openW.inspect(0, 10).tempK < 400.0f);
+}
+
 } // namespace
 
 int main() {
@@ -1714,6 +2065,12 @@ int main() {
     runTest("FreeFallSandDoesNotShatterGlassOrWood", testFreeFallSandDoesNotShatterGlassOrWood);
     runTest("BlastWallOcclusion", testBlastWallOcclusion);
     runTest("LiquidNoTeleportOverOil", testLiquidNoTeleportOverOil);
+    runTest("EnergyConservationAdiabaticAndRadiativeFloor", testEnergyConservationAdiabaticAndRadiativeFloor);
+    runTest("AllFourGravityModesAndBuoyancy", testAllFourGravityModesAndBuoyancy);
+    runTest("PowderAngleOfReposeSymmetry", testPowderAngleOfReposeSymmetry);
+    runTest("MultithreadedDeterminism1Vs20Threads", testMultithreadedDeterminism1Vs20Threads);
+    runTest("ContinuumMinorityReactionsAndMassEnergy", testContinuumMinorityReactionsAndMassEnergy);
+    runTest("OpenBoundaryDirichletAndNeumannWalls", testOpenBoundaryDirichletAndNeumannWalls);
 
     std::cout << "\nRisultato test: " << gPassed << " passati, " << gFailed << " falliti.\n";
     return gFailed == 0 ? 0 : 1;

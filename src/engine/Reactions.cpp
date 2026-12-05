@@ -1,6 +1,7 @@
 #include "sim/SimWorld.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 namespace sim {
@@ -9,6 +10,8 @@ void SimWorld::stepReactions() {
     const int W = m_width;
     const int H = m_height;
     const bool leftToRight = (m_stats.tick & 1u) == 0u;
+    const bool useCont = static_cast<bool>(m_continuum);
+    const uint8_t airIdx = toIdx(MaterialId::Air);
 
     // m_solidMask is unused after stepFluidField(); reuse it as a per-tick reaction guard
     // so neighbor mutations never double-update in the same pass.
@@ -19,10 +22,32 @@ void SimWorld::stepReactions() {
     // Conversions edit elements without reallocating species channels. Cache
     // channel addresses once, including initially empty reaction products.
     std::array<const float *, kMaterialCount> amounts{};
-    if (m_continuum) for (size_t id = 0; id < kMaterialCount; ++id)
-        amounts[id] = m_continuum->field(static_cast<MaterialId>(id)).data();
+    if (useCont) {
+        for (size_t id = 0; id < kMaterialCount; ++id) {
+            amounts[id] = m_continuum->field(static_cast<MaterialId>(id)).data();
+        }
+        m_pool.parallelFor(0, H, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                const int row = y * W;
+                uint32_t mask = 0u;
+                for (size_t id = 1; id < kMaterialCount; ++id) {
+                    const float *__restrict field = amounts[id];
+                    for (int x = 0; x < W; ++x) {
+                        if (field[row + x] > 1e-6f) {
+                            mask |= (1u << id);
+                            break;
+                        }
+                    }
+                }
+                m_rowSpeciesMask[y] = mask;
+            }
+        });
+    }
 
     for (int y = 0; y < H; ++y) {
+        const uint32_t rowMask = useCont ? m_rowSpeciesMask[y] : 0u;
+        if (useCont && rowMask == 0u) continue;
+
         const int xStart = leftToRight ? 0 : (W - 1);
         const int xEnd = leftToRight ? W : -1;
         const int xStep = leftToRight ? 1 : -1;
@@ -30,43 +55,64 @@ void SimWorld::stepReactions() {
         for (int x = xStart; x != xEnd; x += xStep) {
             const int i = y * W + x;
             if (m_solidMask[i]) continue;
+            if (!useCont && m_mat[i] == airIdx) continue;
 
             std::array<MaterialId, kMaterialCount> reactants{};
             size_t reactantCount = 0;
-            if (m_continuum) {
-                for (size_t id = 1; id < kMaterialCount; ++id)
-                    if (amounts[id][i] > 1e-6f)
+            if (useCont) {
+                uint32_t rem = rowMask;
+                while (rem != 0u) {
+                    const unsigned id = static_cast<unsigned>(std::countr_zero(rem));
+                    rem &= (rem - 1u);
+                    if (amounts[id][i] > 1e-6f) {
                         reactants[reactantCount++] = static_cast<MaterialId>(id);
+                    }
+                }
+                if (reactantCount == 0) continue;
             } else {
                 reactants[reactantCount++] = fromIdx(m_mat[i]);
             }
+            bool cellMutated = false;
             for (size_t reaction = 0; reaction < reactantCount; ++reaction) {
                 const MaterialId mat = reactants[reaction];
-                if (mat == MaterialId::Air || (m_continuum && amounts[static_cast<size_t>(mat)][i] <= 1e-6f)) continue;
+                const float preAmount = useCont ? amounts[static_cast<size_t>(mat)][i] : 1.0f;
+                if (mat == MaterialId::Air || (useCont && preAmount <= 1e-6f)) continue;
                 // Reuse the established chemistry for each component present at
                 // entry. Generated products wait until the next tick. Material ID
                 // is only a temporary reaction view; fractions remain authoritative.
                 struct ReactionView {
                     uint8_t &slot;
                     uint8_t original;
+                    uint8_t target;
                     float &life;
+                    float startLife;
                     ContinuumTransport *fields;
                     int x, y;
+                    bool &mutated;
                     ~ReactionView() {
                         if (fields) {
                             const auto current = fromIdx(slot);
-                            if (getMaterial(current).phase != PhaseState::EmptyGas)
+                            if (slot != target) {
+                                mutated = true;
+                            }
+                            if ((slot != target || life != startLife) &&
+                                getMaterial(current).phase != PhaseState::EmptyGas) {
                                 fields->setLifetime(current, x, y, std::max(0.0f, life));
+                            }
                             slot = original;
                         }
                     }
-                } reactionView{m_mat[i], m_mat[i], m_life[i], m_continuum.get(), x, y};
+                } reactionView{m_mat[i],          m_mat[i], toIdx(mat), m_life[i],  m_life[i],
+                               m_continuum.get(), x,        y,          cellMutated};
                 m_mat[i] = toIdx(mat);
-                if (m_continuum && getMaterial(mat).phase != PhaseState::StaticSolid)
-                    m_life[i] = m_continuum->lifetime(mat, x, y);
+                if (useCont && getMaterial(mat).phase != PhaseState::StaticSolid) {
+                    const float contLife = m_continuum->lifetime(mat, x, y);
+                    m_life[i] = contLife;
+                    reactionView.startLife = contLife;
+                }
 
                 const uint32_t rnd = hashCoord(x, y, m_stats.tick);
-                const float reactedAmount = m_continuum ? amounts[static_cast<size_t>(mat)][i] : 1.0f;
+                const float reactedAmount = preAmount;
 
                 // --- 0. Volcanic Geothermal Vent Feeder (tagged Bedrock with m_life >= 500) ---
                 if (mat == MaterialId::Bedrock) {
@@ -157,39 +203,42 @@ void SimWorld::stepReactions() {
                 // --- 1. Energy & Gas Lifecycle ---
                 if (mat == MaterialId::Fire) {
                     m_life[i] -= 1.0f;
-                    m_tempK[i] = std::max(T, 1080.0f);
-                    m_airVy[i] = std::clamp(m_airVy[i] - 0.07f, -12.0f, 12.0f);
+                    const float flameMinT = (useCont && reactedAmount < 0.999f)
+                                                ? (kAmbientTempK + (1080.0f - kAmbientTempK) * reactedAmount)
+                                                : 1080.0f;
+                    m_tempK[i] = std::max(T, flameMinT);
+                    m_airVy[i] = std::clamp(m_airVy[i] - 0.07f * reactedAmount, -12.0f, 12.0f);
 
                     bool extinguished = false;
                     for (int k = 0; k < 4; ++k) {
-                        const int nx = x + dx4[k];
-                        const int ny = y + dy4[k];
+                        const int nx = x + dx4[(k + rnd) & 3];
+                        const int ny = y + dy4[(k + rnd) & 3];
                         if (!inBounds(nx, ny)) continue;
                         const int ni = ny * W + nx;
                         const MaterialId nm = fromIdx(m_mat[ni]);
                         if (nm == MaterialId::Water || nm == MaterialId::SaltWater) {
-                            m_tempK[ni] += 55.0f;
+                            m_tempK[ni] += 55.0f * reactedAmount;
                             convertCell(i, (rnd & 1u) ? MaterialId::Steam : MaterialId::Smoke, true);
                             extinguished = true;
                             break;
                         }
                         if (nm == MaterialId::Ice || nm == MaterialId::Snow) {
-                            m_tempK[ni] += 50.0f;
+                            m_tempK[ni] += 50.0f * reactedAmount;
                             convertCell(i, MaterialId::Steam, true);
                             extinguished = true;
                             break;
                         }
                         // Heat nearby air/gases to drive convective thermal plumes
                         if (nm == MaterialId::Air || nm == MaterialId::Smoke || nm == MaterialId::Steam) {
-                            const float heatBoost = (ny < y) ? 42.0f : 24.0f;
+                            const float heatBoost = ((ny < y) ? 42.0f : 24.0f) * reactedAmount;
                             m_tempK[ni] = std::min(1550.0f, m_tempK[ni] + heatBoost);
-                            m_airVy[ni] = std::clamp(m_airVy[ni] - 0.045f, -12.0f, 12.0f);
+                            m_airVy[ni] = std::clamp(m_airVy[ni] - 0.045f * reactedAmount, -12.0f, 12.0f);
                         }
                     }
                     if (extinguished) continue;
 
                     // Occasional rising embers (Sparks) and trailing Smoke wisps
-                    if (y > 0) {
+                    if (y > 0 && (!useCont || reactedAmount >= 0.25f)) {
                         const int upIdx = (y - 1) * W + x;
                         if (fromIdx(m_mat[upIdx]) == MaterialId::Air && !m_solidMask[upIdx]) {
                             if (m_life[i] > 8.0f && (rnd % 110u) == 0u) {
@@ -220,19 +269,19 @@ void SimWorld::stepReactions() {
                     m_charge[i] = std::max(m_charge[i], 0.9f);
                     bool quenched = false;
                     for (int k = 0; k < 4; ++k) {
-                        const int nx = x + dx4[k];
-                        const int ny = y + dy4[k];
+                        const int nx = x + dx4[(k + rnd) & 3];
+                        const int ny = y + dy4[(k + rnd) & 3];
                         if (!inBounds(nx, ny)) continue;
                         const int ni = ny * W + nx;
                         const MaterialId nm = fromIdx(m_mat[ni]);
                         if (nm == MaterialId::Water || nm == MaterialId::SaltWater) {
-                            m_tempK[ni] += 40.0f;
+                            m_tempK[ni] += 40.0f * reactedAmount;
                             convertCell(i, MaterialId::Steam, true);
                             quenched = true;
                             break;
                         }
                         if (nm == MaterialId::Air) {
-                            m_tempK[ni] = std::min(1400.0f, m_tempK[ni] + 18.0f);
+                            m_tempK[ni] = std::min(1400.0f, m_tempK[ni] + 18.0f * reactedAmount);
                         }
                     }
                     if (quenched) continue;
@@ -246,7 +295,7 @@ void SimWorld::stepReactions() {
                     m_life[i] -= 1.0f;
                     m_tempK[i] = std::max(T, 3400.0f);
                     m_charge[i] = 1.4f;
-                    m_blastDiv[i] += 0.08f;
+                    m_blastDiv[i] += 0.08f * reactedAmount;
                     if (m_life[i] <= 0.0f) {
                         convertCell(i, ((rnd & 1u) ? MaterialId::Fire : MaterialId::Spark), true);
                     }
@@ -254,7 +303,7 @@ void SimWorld::stepReactions() {
                 }
 
                 if (mat == MaterialId::Smoke) {
-                    if (m_continuum) continue; // Lifetime travels with the concentration field.
+                    if (useCont) continue; // Lifetime travels with the concentration field.
                     m_life[i] -= 1.0f;
                     if (m_life[i] <= 0.0f) {
                         convertCell(i, MaterialId::Air, true);
@@ -263,10 +312,10 @@ void SimWorld::stepReactions() {
                 }
 
                 if (mat == MaterialId::Steam) {
-                    m_life[i] -= 0.4f;
+                    if (!useCont) m_life[i] -= 0.4f; // Continuum ages Steam inside stepContinuum().
                     if (T < props.condenseTempK && (rnd % 20u) == 0u) {
                         convertCell(i, MaterialId::Water, true);
-                        m_tempK[i] = std::min(365.0f, T + 18.0f); // Latent heat of condensation
+                        m_tempK[i] = std::min(365.0f, T + 18.0f * reactedAmount); // Latent heat of condensation
                     } else if (m_life[i] <= 0.0f && T < 345.0f) {
                         convertCell(i, MaterialId::Water, true);
                     }
@@ -277,15 +326,15 @@ void SimWorld::stepReactions() {
                 if (mat == MaterialId::Ice || mat == MaterialId::Snow) {
                     if (T > props.meltTempK) {
                         convertCell(i, MaterialId::Water, true);
-                        m_tempK[i] = std::max(273.25f, T - 12.0f); // Latent heat absorbed
+                        m_tempK[i] = std::max(std::min(T, 273.16f), T - 12.0f * reactedAmount); // Latent heat absorbed
                         continue;
                     }
                 } else if (mat == MaterialId::Water) {
                     if (T >= props.boilTempK) {
                         convertCell(i, MaterialId::Steam, true);
-                        m_tempK[i] = std::max(373.15f, T - 18.0f);
+                        m_tempK[i] = std::max(373.15f, T - 18.0f * reactedAmount);
                         m_vy[i] = -0.9f;
-                        m_blastDiv[i] += 0.25f;
+                        m_blastDiv[i] += 0.25f * reactedAmount;
                         continue;
                     }
                     if (T < props.freezeTempK) {
@@ -304,7 +353,7 @@ void SimWorld::stepReactions() {
                         }
                         if (hasIceNucleus && T < props.freezeTempK - 0.3f && (rnd % 3u) == 0u) {
                             convertCell(i, MaterialId::Ice, true);
-                            m_tempK[i] = std::min(273.15f, T + 10.0f);
+                            m_tempK[i] = std::min(273.15f, T + 10.0f * reactedAmount);
                             m_solidMask[i] = 1;
                             continue;
                         }
@@ -312,7 +361,7 @@ void SimWorld::stepReactions() {
                             const uint32_t mod = (T < 258.0f) ? 4u : 10u;
                             if ((rnd % mod) == 0u) {
                                 convertCell(i, MaterialId::Ice, true);
-                                m_tempK[i] = std::min(273.15f, T + 12.0f);
+                                m_tempK[i] = std::min(273.15f, T + 12.0f * reactedAmount);
                                 m_solidMask[i] = 1;
                                 continue;
                             }
@@ -325,7 +374,7 @@ void SimWorld::stepReactions() {
                         } else {
                             convertCell(i, MaterialId::Steam, true);
                             m_vy[i] = -0.95f;
-                            m_blastDiv[i] += 0.22f;
+                            m_blastDiv[i] += 0.22f * reactedAmount;
                         }
                         continue;
                     }
@@ -335,7 +384,7 @@ void SimWorld::stepReactions() {
                         m_solidMask[i] = 1;
                         continue;
                     }
-                } else if (mat == MaterialId::Sand) {
+                } else if (mat == MaterialId::Sand || mat == MaterialId::Glass) {
                     if (T >= props.meltTempK) {
                         convertCell(i, MaterialId::MoltenGlass, true);
                         continue;
@@ -361,15 +410,30 @@ void SimWorld::stepReactions() {
                         continue;
                     }
                 } else if (mat == MaterialId::Lava) {
-                    if (m_continuum && T < props.freezeTempK) {
+                    if (useCont && T < props.freezeTempK) {
                         convertCell(i, MaterialId::Obsidian, true);
                         continue;
                     }
                     // Contact with Water/Ice rapidly quenches Lava -> Obsidian + Steam plume!
                     bool quenched = false;
+                    if (useCont) {
+                        for (MaterialId qMat :
+                             {MaterialId::Water, MaterialId::SaltWater, MaterialId::Ice, MaterialId::Snow}) {
+                            const float water = amounts[static_cast<size_t>(qMat)][i];
+                            if (water <= 1e-6f) continue;
+                            const float reacted = std::min(water, reactedAmount * 0.5f);
+                            const bool saltPrecip = (qMat == MaterialId::SaltWater) && ((rnd % 7u) == 0u);
+                            m_continuum->convertAmount(qMat, saltPrecip ? MaterialId::Salt : MaterialId::Steam, x, y,
+                                                       reacted);
+                            m_tempK[i] = std::max(273.15f, m_tempK[i] - 180.0f * (reacted / reactedAmount));
+                            m_blastDiv[i] += 0.38f * reacted;
+                            quenched = true;
+                            cellMutated = true;
+                        }
+                    }
                     for (int k = 0; k < 4; ++k) {
-                        const int nx = x + dx4[k];
-                        const int ny = y + dy4[k];
+                        const int nx = x + dx4[(k + rnd) & 3];
+                        const int ny = y + dy4[(k + rnd) & 3];
                         if (!inBounds(nx, ny)) continue;
                         const int ni = ny * W + nx;
                         if (m_solidMask[ni]) continue;
@@ -377,15 +441,15 @@ void SimWorld::stepReactions() {
                         if (nm == MaterialId::Water || nm == MaterialId::SaltWater || nm == MaterialId::Ice ||
                             nm == MaterialId::Snow) {
                             const bool saltPrecip = (nm == MaterialId::SaltWater) && ((rnd % 7u) == 0u);
-                            if (m_continuum) {
+                            if (useCont) {
                                 const float water = m_continuum->amount(nm, nx, ny);
                                 const float reacted = std::min(water, reactedAmount * 0.25f);
                                 if (reacted <= 0.0f) continue;
                                 m_continuum->convertAmount(nm, saltPrecip ? MaterialId::Salt : MaterialId::Steam, nx,
                                                            ny, reacted);
-                                refreshContinuumProxy(ni);
+                                refreshContinuumProxy(ni, &amounts);
                                 m_tempK[ni] += 55.0f * reacted;
-                                m_tempK[i] -= 210.0f * (reacted / reactedAmount);
+                                m_tempK[i] = std::max(273.15f, m_tempK[i] - 210.0f * (reacted / reactedAmount));
                                 m_blastDiv[ni] += 0.38f * reacted;
                                 m_solidMask[ni] = 1;
                                 quenched = true;
@@ -399,7 +463,7 @@ void SimWorld::stepReactions() {
                                 m_blastDiv[ni] += 0.38f;
                             }
                             m_solidMask[ni] = 1;
-                            m_tempK[i] -= 210.0f;
+                            m_tempK[i] = std::max(273.15f, m_tempK[i] - 210.0f);
                             quenched = true;
                         }
                     }
@@ -444,7 +508,7 @@ void SimWorld::stepReactions() {
 
                     if (ignite) {
                         if (mat == MaterialId::Nitro) {
-                            if (m_continuum && reactedAmount < 0.999f) {
+                            if (useCont && reactedAmount < 0.999f) {
                                 // Dilute fuel releases proportional expansion locally;
                                 // a trace must not create a full-radius fireball.
                                 m_blastDiv[i] += 6.2f * reactedAmount;
@@ -456,7 +520,9 @@ void SimWorld::stepReactions() {
                         }
                         if (mat == MaterialId::Gunpowder) {
                             m_blastDiv[i] += 3.2f * reactedAmount;
-                            m_tempK[i] = 1750.0f;
+                            m_tempK[i] = (useCont && reactedAmount < 0.999f)
+                                             ? std::max(T, kAmbientTempK + (1750.0f - kAmbientTempK) * reactedAmount)
+                                             : 1750.0f;
                             convertCell(i, ((rnd % 5u) == 0u) ? MaterialId::Spark : MaterialId::Fire, true);
                             m_vy[i] = -1.2f;
                             m_vx[i] += static_cast<float>(static_cast<int>(rnd % 5u) - 2) * 0.45f;
@@ -464,12 +530,17 @@ void SimWorld::stepReactions() {
                         }
                         if (mat == MaterialId::Methane) {
                             m_blastDiv[i] += 1.5f * reactedAmount;
-                            m_tempK[i] = 1650.0f;
+                            m_tempK[i] = (useCont && reactedAmount < 0.999f)
+                                             ? std::max(T, kAmbientTempK + (1650.0f - kAmbientTempK) * reactedAmount)
+                                             : 1650.0f;
                             convertCell(i, MaterialId::Fire, true);
                             continue;
                         }
                         if (mat == MaterialId::Oil) {
-                            m_tempK[i] = std::max(T, 1320.0f);
+                            const float oilPeakT = (useCont && reactedAmount < 0.999f)
+                                                       ? (kAmbientTempK + (1320.0f - kAmbientTempK) * reactedAmount)
+                                                       : 1320.0f;
+                            m_tempK[i] = std::max(T, oilPeakT);
                             convertCell(i, MaterialId::Fire, true);
                             m_life[i] = 42.0f;
                             continue;
@@ -480,7 +551,7 @@ void SimWorld::stepReactions() {
                             if ((rnd % burnMod) == 0u) {
                                 convertCell(i, MaterialId::Fire, true);
                                 m_life[i] = 32.0f;
-                            } else {
+                            } else if (!useCont || reactedAmount >= 0.25f) {
                                 // Emit flame/smoke into an adjacent Air pixel
                                 for (int k = 0; k < 4; ++k) {
                                     const int nx = x + dx4[(k + rnd) & 3];
@@ -489,7 +560,7 @@ void SimWorld::stepReactions() {
                                         const int ni = ny * W + nx;
                                         if (fromIdx(m_mat[ni]) == MaterialId::Air && !m_solidMask[ni]) {
                                             const bool emitSmoke = (ny < y) && ((rnd % 8u) == 0u);
-                                            if (m_continuum)
+                                            if (useCont)
                                                 convertCell(ni, emitSmoke ? MaterialId::Smoke : MaterialId::Fire,
                                                             false);
                                             else
@@ -538,12 +609,23 @@ void SimWorld::stepReactions() {
                                 bubbleGas = ((rnd & 1u) == 0u) ? MaterialId::Methane : MaterialId::Smoke;
                             }
 
-                            convertCell(ni, bubbleGas, true);
+                            if (useCont) {
+                                const float targetAmt = amounts[static_cast<size_t>(nm)][ni];
+                                const float corrodeAmt = std::min(targetAmt, reactedAmount);
+                                if (corrodeAmt <= 0.0f) continue;
+                                m_continuum->convertAmount(nm, bubbleGas, nx, ny, corrodeAmt);
+                                refreshContinuumProxy(ni, &amounts);
+                                m_tempK[ni] += 70.0f * corrodeAmt;
+                                m_tempK[i] += 45.0f * corrodeAmt;
+                                m_blastDiv[ni] += 0.12f * corrodeAmt;
+                            } else {
+                                convertCell(ni, bubbleGas, true);
+                                m_tempK[ni] += 70.0f;
+                                m_tempK[i] += 45.0f;
+                                m_blastDiv[ni] += 0.12f;
+                            }
                             m_vy[ni] = -0.95f;
                             m_vx[ni] = static_cast<float>(static_cast<int>((rnd >> 2) % 3u) - 1) * 0.3f;
-                            m_blastDiv[ni] += 0.12f;
-                            m_tempK[ni] += 70.0f;
-                            m_tempK[i] += 45.0f;
                             m_solidMask[ni] = 1;
 
                             m_life[i] -= 16.0f;
@@ -566,15 +648,36 @@ void SimWorld::stepReactions() {
                         if (m_solidMask[ni]) continue;
                         const MaterialId nm = fromIdx(m_mat[ni]);
                         if (nm == MaterialId::Water && (rnd % 5u) == 0u) {
-                            convertCell(ni, MaterialId::SaltWater, true);
+                            if (useCont) {
+                                const float waterAmt = amounts[static_cast<size_t>(MaterialId::Water)][ni];
+                                const float dissolveAmt = std::min(waterAmt, reactedAmount);
+                                if (dissolveAmt <= 0.0f) continue;
+                                m_continuum->convertAmount(MaterialId::Water, MaterialId::SaltWater, nx, ny,
+                                                           dissolveAmt);
+                                m_continuum->convertAmount(MaterialId::Salt, MaterialId::Air, x, y, dissolveAmt);
+                                refreshContinuumProxy(ni, &amounts);
+                                cellMutated = true;
+                            } else {
+                                convertCell(ni, MaterialId::SaltWater, true);
+                                convertCell(i, MaterialId::Air, true);
+                            }
                             m_solidMask[ni] = 1;
-                            convertCell(i, MaterialId::Air, true);
                             break;
                         }
                         if ((nm == MaterialId::Ice || nm == MaterialId::Snow) && T > 255.0f && (rnd % 16u) == 0u) {
-                            convertCell(ni, MaterialId::SaltWater, true);
+                            if (useCont) {
+                                const float iceAmt = amounts[static_cast<size_t>(nm)][ni];
+                                const float dissolveAmt = std::min(iceAmt, reactedAmount);
+                                if (dissolveAmt <= 0.0f) continue;
+                                m_continuum->convertAmount(nm, MaterialId::SaltWater, nx, ny, dissolveAmt);
+                                m_continuum->convertAmount(MaterialId::Salt, MaterialId::Air, x, y, dissolveAmt);
+                                refreshContinuumProxy(ni, &amounts);
+                                cellMutated = true;
+                            } else {
+                                convertCell(ni, MaterialId::SaltWater, true);
+                                convertCell(i, MaterialId::Air, true);
+                            }
                             m_solidMask[ni] = 1;
-                            convertCell(i, MaterialId::Air, true);
                             break;
                         }
                     }
@@ -661,7 +764,7 @@ void SimWorld::stepReactions() {
                     }
                 }
             }
-            if (m_continuum) refreshContinuumProxy(i, &amounts);
+            if (useCont && cellMutated) refreshContinuumProxy(i, &amounts);
         }
     }
 }

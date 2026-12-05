@@ -208,7 +208,7 @@ private:
     int m_width;
     int m_height;
     int m_count;
-    ThreadPool m_pool;
+    mutable ThreadPool m_pool;
 
     GravityMode m_gravityMode = GravityMode::Earth;
     BoundaryMode m_boundaryMode = BoundaryMode::Closed;
@@ -216,6 +216,16 @@ private:
 
     uint32_t m_rngState;
     uint8_t m_tickParity = 1;
+
+    // --- Per-row reusable scratch buffers (zero per-tick heap allocations, deterministic parallel reductions) ---
+    mutable std::vector<double> m_rowThermal;
+    std::vector<double> m_rowKinetic;
+    std::vector<uint32_t> m_rowActive;
+    std::vector<float> m_rowMinT;
+    std::vector<float> m_rowMaxT;
+    std::vector<float> m_rowMaxP;
+    std::vector<uint8_t> m_rowFlags;
+    std::vector<uint32_t> m_rowSpeciesMask;
 
     // --- Per-pixel particle state (SOA) ---
     std::vector<uint8_t> m_mat;

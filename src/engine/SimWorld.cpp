@@ -53,6 +53,16 @@ SimWorld::SimWorld(int width, int height, unsigned threads, uint32_t seed)
 
     m_framebuffer.assign(n, 0xFF000000u);
 
+    const size_t rows = static_cast<size_t>(m_height);
+    m_rowThermal.assign(rows, 0.0);
+    m_rowKinetic.assign(rows, 0.0);
+    m_rowActive.assign(rows, 0u);
+    m_rowMinT.assign(rows, kAmbientTempK);
+    m_rowMaxT.assign(rows, kAmbientTempK);
+    m_rowMaxP.assign(rows, 0.0f);
+    m_rowFlags.assign(rows, 0u);
+    m_rowSpeciesMask.assign(rows, 0u);
+
     clear(MaterialId::Air);
 }
 
@@ -592,6 +602,81 @@ void SimWorld::step() {
 }
 
 void SimWorld::computeStats() {
+    const int W = m_width;
+    const int H = m_height;
+    const uint8_t *__restrict mat = m_mat.data();
+    const float *__restrict temp = m_tempK.data();
+    const float *__restrict airVx = m_airVx.data();
+    const float *__restrict airVy = m_airVy.data();
+    const float *__restrict pVx = m_vx.data();
+    const float *__restrict pVy = m_vy.data();
+    const float *__restrict press = m_pressure.data();
+
+    std::array<const float *, kMaterialCount> contAmounts{};
+    const bool useCont = static_cast<bool>(m_continuum);
+    if (useCont) {
+        for (size_t id = 0; id < kMaterialCount; ++id) {
+            contAmounts[id] = m_continuum->field(static_cast<MaterialId>(id)).data();
+        }
+    }
+
+    m_pool.parallelFor(0, H, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const int row = y * W;
+            uint32_t rowAct = 0;
+            double rowTherm = 0.0;
+            double rowKin = 0.0;
+            float rowMinT = 1e9f;
+            float rowMaxT = -1e9f;
+            float rowMaxP = 0.0f;
+
+            for (int x = 0; x < W; ++x) {
+                const int i = row + x;
+                const uint8_t rawM = mat[i];
+                const MaterialId m = fromIdx(rawM);
+                const auto &props = getMaterial(m);
+                const float T = temp[i];
+                if (!useCont) {
+                    rowTherm += static_cast<double>(props.heatCapacity) * static_cast<double>(T);
+                }
+
+                const float av2 = airVx[i] * airVx[i] + airVy[i] * airVy[i];
+                rowKin += 0.5 * 0.02 * static_cast<double>(av2);
+
+                if (m != MaterialId::Air) {
+                    ++rowAct;
+                    if (props.isMovable()) {
+                        const float pv2 = pVx[i] * pVx[i] + pVy[i] * pVy[i];
+                        rowKin += 0.5 * static_cast<double>(props.density) * static_cast<double>(pv2);
+                    }
+                }
+                if (T < rowMinT) rowMinT = T;
+                if (T > rowMaxT) rowMaxT = T;
+                const float ap = std::abs(press[i]);
+                if (ap > rowMaxP) rowMaxP = ap;
+            }
+
+            if (useCont) {
+                for (size_t id = 0; id < kMaterialCount; ++id) {
+                    const float *__restrict amt = contAmounts[id];
+                    const double c = static_cast<double>(kMaterialTable[id].heatCapacity);
+                    double matSum = 0.0;
+                    for (int x = 0; x < W; ++x) {
+                        matSum += static_cast<double>(amt[row + x]) * static_cast<double>(temp[row + x]);
+                    }
+                    rowTherm += matSum * c;
+                }
+            }
+
+            m_rowActive[y] = rowAct;
+            m_rowThermal[y] = rowTherm;
+            m_rowKinetic[y] = rowKin;
+            m_rowMinT[y] = rowMinT;
+            m_rowMaxT[y] = rowMaxT;
+            m_rowMaxP[y] = rowMaxP;
+        }
+    });
+
     uint32_t active = 0;
     double thermal = 0.0;
     double kinetic = 0.0;
@@ -599,30 +684,17 @@ void SimWorld::computeStats() {
     float maxT = -1e9f;
     float maxP = 0.0f;
 
-    for (int i = 0; i < m_count; ++i) {
-        const MaterialId m = fromIdx(m_mat[i]);
-        const auto &props = getMaterial(m);
-        const float T = m_tempK[i];
-        thermal += static_cast<double>(props.heatCapacity) * static_cast<double>(T);
-
-        const float av2 = m_airVx[i] * m_airVx[i] + m_airVy[i] * m_airVy[i];
-        kinetic += 0.5 * 0.02 * static_cast<double>(av2);
-
-        if (m != MaterialId::Air) {
-            ++active;
-            if (props.isMovable()) {
-                const float pv2 = m_vx[i] * m_vx[i] + m_vy[i] * m_vy[i];
-                kinetic += 0.5 * static_cast<double>(props.density) * static_cast<double>(pv2);
-            }
-        }
-        if (T < minT) minT = T;
-        if (T > maxT) maxT = T;
-        const float ap = std::abs(m_pressure[i]);
-        if (ap > maxP) maxP = ap;
+    for (int y = 0; y < H; ++y) {
+        active += m_rowActive[y];
+        thermal += m_rowThermal[y];
+        kinetic += m_rowKinetic[y];
+        if (m_rowMinT[y] < minT) minT = m_rowMinT[y];
+        if (m_rowMaxT[y] > maxT) maxT = m_rowMaxT[y];
+        if (m_rowMaxP[y] > maxP) maxP = m_rowMaxP[y];
     }
 
     m_stats.activeParticles = active;
-    m_stats.totalThermalEnergy = m_continuum ? computeTotalThermalEnergy() : thermal;
+    m_stats.totalThermalEnergy = thermal;
     m_stats.totalKineticEnergy = kinetic;
     m_stats.minTempK = minT;
     m_stats.maxTempK = maxT;
@@ -660,16 +732,49 @@ uint32_t SimWorld::countMaterial(MaterialId mat) const noexcept {
 }
 
 double SimWorld::computeTotalThermalEnergy() const noexcept {
-    double sum = 0.0;
+    const int W = m_width;
+    const int H = m_height;
+    const float *__restrict temp = m_tempK.data();
+
     if (m_continuum) {
-        for (const auto &material : getAllMaterials()) {
-            const auto amounts = m_continuum->field(material.id);
-            for (int i = 0; i < m_count; ++i) sum += static_cast<double>(amounts[i]) * material.heatCapacity * m_tempK[i];
+        std::array<const float *, kMaterialCount> contAmounts{};
+        for (size_t id = 0; id < kMaterialCount; ++id) {
+            contAmounts[id] = m_continuum->field(static_cast<MaterialId>(id)).data();
         }
-        return sum;
+        m_pool.parallelFor(0, H, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                const int row = y * W;
+                double rowSum = 0.0;
+                for (size_t id = 0; id < kMaterialCount; ++id) {
+                    const float *__restrict amt = contAmounts[id];
+                    const double c = static_cast<double>(kMaterialTable[id].heatCapacity);
+                    double matSum = 0.0;
+                    for (int x = 0; x < W; ++x) {
+                        matSum += static_cast<double>(amt[row + x]) * static_cast<double>(temp[row + x]);
+                    }
+                    rowSum += matSum * c;
+                }
+                m_rowThermal[y] = rowSum;
+            }
+        });
+    } else {
+        const uint8_t *__restrict mat = m_mat.data();
+        m_pool.parallelFor(0, H, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                const int row = y * W;
+                double rowSum = 0.0;
+                for (int x = 0; x < W; ++x) {
+                    rowSum += static_cast<double>(getMaterial(fromIdx(mat[row + x])).heatCapacity) *
+                              static_cast<double>(temp[row + x]);
+                }
+                m_rowThermal[y] = rowSum;
+            }
+        });
     }
-    for (int i = 0; i < m_count; ++i) {
-        sum += static_cast<double>(getMaterial(fromIdx(m_mat[i])).heatCapacity) * static_cast<double>(m_tempK[i]);
+
+    double sum = 0.0;
+    for (int y = 0; y < H; ++y) {
+        sum += m_rowThermal[y];
     }
     return sum;
 }
