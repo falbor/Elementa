@@ -8,8 +8,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <iostream>
 #include <fstream>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -273,23 +273,18 @@ vec3 srgbToLinear(vec3 c) {
 
 vec3 blackbodyHDR(float tempK) {
     if (tempK < 720.0) return vec3(0.0);
-    float t = clamp((tempK - 720.0) / 3200.0, 0.0, 1.5);
-    float intensity = min(2.2, 0.16 + 1.55 * pow(max(min(t, 1.25), 0.0001), 0.85));
-    vec3 col = vec3(0.0);
-    if (tempK < 1200.0) {
-        float u = (tempK - 720.0) / 480.0;
-        col = vec3(clamp(0.35 + 0.65 * u, 0.0, 1.0), clamp(0.28 * u * u, 0.0, 1.0), 0.0);
-    } else if (tempK < 2000.0) {
-        float u = (tempK - 1200.0) / 800.0;
-        col = vec3(1.0, clamp(0.28 + 0.58 * u, 0.0, 1.0), clamp(0.32 * u * u, 0.0, 1.0));
-    } else if (tempK < 3200.0) {
-        float u = (tempK - 2000.0) / 1200.0;
-        col = vec3(1.0, clamp(0.86 + 0.14 * u, 0.0, 1.0), clamp(0.32 + 0.60 * u, 0.0, 1.0));
-    } else {
-        float u = clamp((tempK - 3200.0) / 1800.0, 0.0, 1.0);
-        col = vec3(1.0 - 0.14 * u, 1.0 - 0.04 * u, 1.0);
-    }
-    return pow(max(col, vec3(0.0)), vec3(2.0)) * intensity;
+    float T = clamp(tempK, 720.0, 6500.0);
+    // Planck spectral radiance B(lambda, T) at effective sRGB wavelengths (650nm, 530nm, 460nm)
+    // c2 = hc / kB = 1.4388e7 nm*K; (650 / lambda)^5 weight preserves Wien displacement chromaticity.
+    const vec3 invLambda = vec3(1.0 / 650.0, 1.0 / 530.0, 1.0 / 460.0);
+    const vec3 w5 = vec3(1.0, 2.7793, 5.6219);
+    vec3 x = min((1.4388e7 / T) * invLambda, vec3(60.0));
+    vec3 planck = w5 / max(exp(x) - vec3(1.0), vec3(1e-6));
+    vec3 chrom = planck / max(max(planck.r, max(planck.g, planck.b)), 1e-12);
+    float draper = smoothstep(720.0, 860.0, T);
+    float tNorm = clamp((T - 720.0) / 3200.0, 0.0, 1.45);
+    float intensity = draper * min(2.35, 0.18 + 1.60 * pow(max(tNorm, 0.0001), 0.85));
+    return chrom * intensity;
 }
 )glsl";
 
@@ -362,6 +357,8 @@ uniform sampler2D uSimStateTex;
 uniform sampler2D uSimLightTex;
 uniform sampler2D uSimKinematicsTex;
 uniform sampler2D uMatLutTex;
+uniform sampler2D uContinuumTex;
+uniform int uContinuumEnabled;
 uniform vec2 uSimSize;
 uniform vec2 uInvSimSize;
 uniform int uShadowsEnabled;
@@ -779,15 +776,22 @@ void main() {
         hazeVec = vec2(hx, hy) * hazeAmp;
     }
 
-    if (uContinuumEnabled != 0 && (m.phase == PHASE_GAS || m.phase == PHASE_LIQUID)) {
+    if (uContinuumEnabled != 0 && m.phase == PHASE_GAS) {
         vec4 fluid = texture(uContinuumTex, simUv);
-        vec3 color = fluid.a > 0.000001 ? srgbToLinear(fluid.rgb / fluid.a) : vec3(0.0);
-        vec3 lit = color * (vec3(0.78) + sunColor * (0.16 * sunVis) + localLight * 0.30);
-        vec3 col = atmBg * (1.0 - fluid.a) + lit * fluid.a;
-        if (tempK >= 720.0) col += blackbodyHDR(tempK) * fluid.a * 0.60;
-        fragScene = vec4(col, 1.0);
-        fragRefract = vec4(vec2(128.0 / 255.0), 0.0, 0.0);
-        return;
+        if (fluid.a > 0.001) {
+            vec3 color = srgbToLinear(fluid.rgb / fluid.a);
+            vec3 fluidAmb = vec3(0.35 + 1.25 * uAmbientLight);
+            vec3 lit = color * (fluidAmb + sunColor * (0.20 * sunVis) + localLight * 0.38);
+            vec3 col = atmBg * (1.0 - fluid.a) + lit * fluid.a;
+            col += vec3(0.16, 0.32, 0.58) * (shockwave * 0.38) * (1.0 - fluid.a * 0.5);
+            if (tempK >= 720.0) col += blackbodyHDR(tempK) * mix(1.0, 0.65, fluid.a);
+            if (charge > 0.04) col += vec3(0.12, 0.48, 1.0) * min(1.5, (charge - 0.04) * 0.48);
+            fragScene = vec4(max(col, vec3(0.0)), 1.0);
+            float airRefractW =
+                (matId == MAT_AIR && fluid.a < 0.05 && (hazeAmp > 0.005 || shockwave > 0.02)) ? 0.55 : 0.0;
+            fragRefract = vec4(clamp(hazeVec * 0.5 + vec2(128.0 / 255.0), 0.0, 1.0), 0.0, airRefractW);
+            return;
+        }
     }
     if (matId == MAT_AIR) {
         vec3 col = atmBg + vec3(0.16, 0.32, 0.58) * (shockwave * 0.38);
@@ -805,23 +809,19 @@ void main() {
         return;
     }
 
-    if (m.phase == PHASE_LIQUID) {
-        float depth = computeOpticalDepth24(simUv, matId);
-        float tone = 0.88 + 0.12 * exp(-depth * 0.045);
-        vec3 col = srgbToLinear(m.baseColor) * tone *
-                   (vec3(0.78) + sunColor * (0.16 * sunVis) + localLight * 0.30);
-        if (tempK >= 720.0) col += blackbodyHDR(tempK) * 0.60;
-        fragScene = vec4(col, 1.0);
-        fragRefract = vec4(vec2(128.0 / 255.0), 0.0, 0.0);
-        return;
-    }
-
     if (isOpticalTransparentMat(matId)) {
 )glsl";
 
 constexpr const char *kPass2MainPart2Chunk = R"glsl(
         float normScale = (m.phase == PHASE_SOLID) ? 2.8 : 2.1;
         vec3 N = computeNormal25D(simUv, normScale);
+        if (uContinuumEnabled != 0 && m.phase == PHASE_LIQUID) {
+            float fL = texture(uContinuumTex, clamp(simUv - vec2(uInvSimSize.x, 0.0), 0.0, 1.0)).a;
+            float fR = texture(uContinuumTex, clamp(simUv + vec2(uInvSimSize.x, 0.0), 0.0, 1.0)).a;
+            float fU = texture(uContinuumTex, clamp(simUv - vec2(0.0, uInvSimSize.y), 0.0, 1.0)).a;
+            float fD = texture(uContinuumTex, clamp(simUv + vec2(0.0, uInvSimSize.y), 0.0, 1.0)).a;
+            N = normalize(N + vec3((fL - fR) * 1.4, (fD - fU) * 1.4, 0.0));
+        }
         if (m.phase == PHASE_LIQUID) {
             float w1 = sin(simPx.x * 0.36 - uTime * 3.8 + simPx.y * 0.11);
             float w2 = cos(simPx.x * 0.22 + uTime * 2.7 - simPx.y * 0.19);
@@ -830,9 +830,21 @@ constexpr const char *kPass2MainPart2Chunk = R"glsl(
             vec2 vf = voronoiF1F2(simPx * 0.12);
             N = normalize(N + vec3(vf.x - 0.4, vf.y - 0.6, 0.0) * 0.16);
         }
-        vec3 T = refract(vec3(0.0, 0.0, -1.0), N, 1.0 / max(m.ior, 1.001));
-        vec2 snell = T.xy * m.refractStrength * 1.65 + hazeVec * 0.45;
+        // Snell refraction + Total Internal Reflection (TIR when sin(theta) >= n_air / n_mat)
+        float etaIn = 1.0003 / max(m.ior, 1.0003);
+        float etaOut = max(m.ior, 1.0003) / 1.0003;
+        vec3 I = vec3(0.0, 0.0, -1.0);
+        vec3 T = refract(I, N, etaIn);
+        float cosN = clamp(N.z, 0.0, 1.0);
+        float kExit = 1.0 - etaOut * etaOut * max(0.0, 1.0 - cosN * cosN);
+        vec2 snell = (kExit < 0.0 || dot(T, T) < 1e-6)
+                         ? reflect(I, N).xy * m.refractStrength * 1.45 + hazeVec * 0.45
+                         : T.xy * m.refractStrength * 1.65 + hazeVec * 0.45;
         float optDepth = computeOpticalDepth24(simUv, matId);
+        if (uContinuumEnabled != 0 && m.phase == PHASE_LIQUID) {
+            float cov = clamp(texture(uContinuumTex, simUv).a, 0.0, 1.0);
+            optDepth *= mix(0.25, 1.0, cov);
+        }
         fragScene = vec4(atmBg, 1.0);
         fragRefract = vec4(clamp(snell * 0.5 + vec2(128.0 / 255.0), 0.0, 1.0),
                            clamp(optDepth / 24.0, 0.0, 1.0), 1.0);
@@ -870,6 +882,12 @@ constexpr const char *kPass2MainPart2Chunk = R"glsl(
         }
     }
 
+    if (uContinuumEnabled != 0 && m.phase == PHASE_LIQUID) {
+        float cov = clamp(texture(uContinuumTex, simUv).a, 0.0, 1.0);
+        if (cov < 0.999) {
+            col = mix(atmBg, col, smoothstep(0.0, 0.30, cov));
+        }
+    }
     if (tempK >= 720.0) {
         float bbWeight = (m.phase == PHASE_ENERGY) ? 0.40 : ((matId == MAT_LAVA) ? 0.45 : 0.88);
         col += blackbodyHDR(tempK) * bbWeight;
@@ -893,6 +911,8 @@ uniform sampler2D uSimStateTex;
 uniform sampler2D uSimLightTex;
 uniform sampler2D uSimKinematicsTex;
 uniform sampler2D uMatLutTex;
+uniform sampler2D uContinuumTex;
+uniform int uContinuumEnabled;
 uniform vec2 uSimSize;
 uniform vec2 uInvSimSize;
 uniform float uTime;
@@ -958,6 +978,15 @@ void main() {
         // Beer-Lambert transmission + volumetric single-scattering
         vec3 extinction = exp(-clamp(m.sigma * depth, vec3(0.0), vec3(10.0)));
         vec3 baseLin = srgbToLinear(m.baseColor);
+        float contCov = 1.0;
+        if (uContinuumEnabled != 0 && m.phase == PHASE_LIQUID) {
+            vec4 fluid = texture(uContinuumTex, simUv);
+            contCov = clamp(fluid.a, 0.0, 1.0);
+            if (fluid.a > 0.005) {
+                vec3 mixLin = srgbToLinear(fluid.rgb / fluid.a);
+                baseLin = mix(baseLin, mixLin, 0.65);
+            }
+        }
         vec3 irr = ambientSky + sunColor * sunVis * 0.88 + localLight * 0.95;
         vec3 inScatter = baseLin * irr * (vec3(1.0) - extinction * 0.68) * (m.phase == PHASE_SOLID ? 0.34 : 0.62);
         vec3 col = refracted * extinction + inScatter;
@@ -968,6 +997,13 @@ void main() {
         float occU = texture(uSimKinematicsTex, simUv - vec2(0.0, uInvSimSize.y)).a;
         float occD = texture(uSimKinematicsTex, simUv + vec2(0.0, uInvSimSize.y)).a;
         vec3 N = normalize(vec3((occL - occR) * 2.6, (occD - occU) * 2.6, 0.72));
+        if (uContinuumEnabled != 0 && m.phase == PHASE_LIQUID) {
+            float fL = texture(uContinuumTex, clamp(simUv - vec2(uInvSimSize.x, 0.0), 0.0, 1.0)).a;
+            float fR = texture(uContinuumTex, clamp(simUv + vec2(uInvSimSize.x, 0.0), 0.0, 1.0)).a;
+            float fU = texture(uContinuumTex, clamp(simUv - vec2(0.0, uInvSimSize.y), 0.0, 1.0)).a;
+            float fD = texture(uContinuumTex, clamp(simUv + vec2(0.0, uInvSimSize.y), 0.0, 1.0)).a;
+            N = normalize(N + vec3((fL - fR) * 1.4, (fD - fU) * 1.4, 0.0));
+        }
         if (m.phase == PHASE_LIQUID) {
             float w1 = sin(simPx.x * 0.36 - uTime * 3.8 + simPx.y * 0.11);
             float w2 = cos(simPx.x * 0.22 + uTime * 2.7 - simPx.y * 0.19);
@@ -1008,18 +1044,21 @@ constexpr const char *kPass3CompositePart2Chunk = R"glsl(
             col += srgbToLinear(m.emissive) * 0.45;
         }
 
-        // Schlick Fresnel sky reflection + GGX sun specular
+        // Schlick Fresnel sky reflection + Total Internal Reflection + GGX sun specular
         vec3 V = vec3(0.0, 0.0, 1.0);
         vec3 L = normalize(vec3(-0.46, 0.89, 0.52));
         vec3 H = normalize(L + V);
         float NdotV = max(dot(N, V), 0.001);
         float NdotL = max(dot(N, L), 0.0);
         float NdotH = max(dot(N, H), 0.0);
-        float f0 = pow((m.ior - 1.0) / (m.ior + 1.0), 2.0);
-        float fresnel = f0 + (1.0 - f0) * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0);
+        float etaOut = max(m.ior, 1.0003) / 1.0003;
+        float kExit = 1.0 - etaOut * etaOut * max(0.0, 1.0 - NdotV * NdotV);
+        float f0 = pow((m.ior - 1.0003) / (m.ior + 1.0003), 2.0);
+        float fresnel = (kExit < 0.0) ? 1.0 : (f0 + (1.0 - f0) * pow(clamp(1.0 - NdotV, 0.0, 1.0), 5.0));
         vec3 skyRefl = mix(vec3(0.06, 0.11, 0.20), vec3(0.42, 0.62, 0.88), clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
         skyRefl *= (0.35 + 0.85 * uAmbientLight + 0.45 * uSunIntensity * sunVis);
-        col = mix(col, skyRefl + localLight * 0.25, clamp(fresnel * 1.35, 0.0, 0.78));
+        float reflBlend = (kExit < 0.0) ? 0.86 : clamp(fresnel * 1.35, 0.0, 0.78);
+        col = mix(col, skyRefl + localLight * 0.25, reflBlend);
 
         float a = max(0.05, m.roughness * m.roughness);
         float a2 = a * a;
@@ -1047,6 +1086,10 @@ constexpr const char *kPass3CompositePart3Chunk = R"glsl(
                 if (matId == MAT_ACID) foamCol *= vec3(0.78, 1.15, 0.62);
                 col = mix(col + vec3(0.10, 0.16, 0.24) * (0.5 + 0.5 * sunVis), foamCol, foam * 0.68);
             }
+        }
+
+        if (uContinuumEnabled != 0 && m.phase == PHASE_LIQUID && contCov < 0.999) {
+            col = mix(refracted, col, smoothstep(0.01, 0.25, contCov));
         }
 
         if (tempK >= 720.0) col += blackbodyHDR(tempK) * 0.75;
@@ -1193,7 +1236,7 @@ uniform sampler2D uFluidMatTex;
 uniform vec2 uFluidTexel;
 
 bool continuousMedium(vec2 uv) {
-    int id = int(floor(texture(uFluidStateTex, vec2(uv.x, 1.0 - uv.y)).r * 255.0 + 0.5));
+    int id = clamp(int(floor(texture(uFluidStateTex, vec2(uv.x, 1.0 - uv.y)).r * 255.0 + 0.5)), 0, 27);
     int phase = int(floor((texelFetch(uFluidMatTex, ivec2(id, 0), 0).x + 0.25) / 65536.0));
     return phase == 0 || phase == 2;
 }
@@ -1262,12 +1305,22 @@ void main() {
 
 struct ScopedGlState {
     const GlProcs &gl;
+    GLint prevDrawFbo = 0;
+    GLint prevReadFbo = 0;
     GLint prevViewport[4]{};
     GLint prevProgram = 0;
     GLint prevVao = 0;
     GLint prevActiveTex = GL_TEXTURE0;
-    std::array<GLint, 7> prevTex2D{};
-    std::array<GLint, 7> prevSampler{};
+    GLint prevPackBuffer = 0;
+    GLint prevUnpackBuffer = 0;
+    GLint prevPackAlign = 4;
+    GLint prevUnpackAlign = 4;
+    GLint prevPackRowLen = 0;
+    GLint prevUnpackRowLen = 0;
+    GLint prevPolygonMode[2]{GL_FILL, GL_FILL};
+    GLboolean prevColorMask[4]{GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+    std::array<GLint, 8> prevTex2D{};
+    std::array<GLint, 8> prevSampler{};
     GLint prevBlendSrcRgb = GL_ONE;
     GLint prevBlendDstRgb = GL_ZERO;
     GLint prevBlendSrcAlpha = GL_ONE;
@@ -1279,14 +1332,27 @@ struct ScopedGlState {
     GLboolean prevScissor = GL_FALSE;
     GLboolean prevCull = GL_FALSE;
     GLboolean prevStencil = GL_FALSE;
+    GLboolean prevSrgb = GL_FALSE;
+    GLboolean prevDiscard = GL_FALSE;
+    GLboolean prevDither = GL_TRUE;
 
     explicit ScopedGlState(const GlProcs &procs) noexcept : gl(procs) {
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
         glGetIntegerv(GL_VIEWPORT, prevViewport);
         glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
         glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+        glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPackBuffer);
+        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prevUnpackBuffer);
+        glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlign);
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlign);
+        glGetIntegerv(GL_PACK_ROW_LENGTH, &prevPackRowLen);
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevUnpackRowLen);
+        glGetIntegerv(GL_POLYGON_MODE, prevPolygonMode);
+        glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
 
-        for (GLuint u = 0; u < 7; ++u) {
+        for (GLuint u = 0; u < 8; ++u) {
             gl.ActiveTexture(GL_TEXTURE0 + u);
             glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2D[u]);
             if (gl.BindSampler) {
@@ -1307,10 +1373,22 @@ struct ScopedGlState {
         prevScissor = glIsEnabled(GL_SCISSOR_TEST);
         prevCull = glIsEnabled(GL_CULL_FACE);
         prevStencil = glIsEnabled(GL_STENCIL_TEST);
+        prevSrgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+        prevDiscard = glIsEnabled(GL_RASTERIZER_DISCARD);
+        prevDither = glIsEnabled(GL_DITHER);
+
+        gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        glDisable(GL_FRAMEBUFFER_SRGB);
+        glDisable(GL_RASTERIZER_DISCARD);
+        glDisable(GL_DITHER);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
     }
 
     ~ScopedGlState() {
-        gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
 
         if (prevProgram == 0 || gl.IsProgram(static_cast<GLuint>(prevProgram))) {
             gl.UseProgram(static_cast<GLuint>(prevProgram));
@@ -1319,7 +1397,7 @@ struct ScopedGlState {
         }
         gl.BindVertexArray(static_cast<GLuint>(prevVao));
 
-        for (GLuint u = 0; u < 7; ++u) {
+        for (GLuint u = 0; u < 8; ++u) {
             gl.ActiveTexture(GL_TEXTURE0 + u);
             glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex2D[u]));
             if (gl.BindSampler) {
@@ -1327,6 +1405,14 @@ struct ScopedGlState {
             }
         }
         gl.ActiveTexture(static_cast<GLenum>(prevActiveTex));
+        gl.BindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(prevPackBuffer));
+        gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(prevUnpackBuffer));
+        glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlign);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
+        glPixelStorei(GL_PACK_ROW_LENGTH, prevPackRowLen);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, prevUnpackRowLen);
+        glPolygonMode(GL_FRONT_AND_BACK, static_cast<GLenum>(prevPolygonMode[0]));
+        glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
 
         gl.BlendEquationSeparate(static_cast<GLenum>(prevBlendEqRgb), static_cast<GLenum>(prevBlendEqAlpha));
         gl.BlendFuncSeparate(static_cast<GLenum>(prevBlendSrcRgb), static_cast<GLenum>(prevBlendDstRgb),
@@ -1351,6 +1437,18 @@ struct ScopedGlState {
             glEnable(GL_STENCIL_TEST);
         else
             glDisable(GL_STENCIL_TEST);
+        if (prevSrgb)
+            glEnable(GL_FRAMEBUFFER_SRGB);
+        else
+            glDisable(GL_FRAMEBUFFER_SRGB);
+        if (prevDiscard)
+            glEnable(GL_RASTERIZER_DISCARD);
+        else
+            glDisable(GL_RASTERIZER_DISCARD);
+        if (prevDither)
+            glEnable(GL_DITHER);
+        else
+            glDisable(GL_DITHER);
 
         glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
     }
@@ -1552,6 +1650,8 @@ struct GlShaderPipeline::Impl {
     // Dynamic SimWorld textures
     GLuint texSimState = 0;
     GLuint texContinuum = 0;
+    int continuumTexW = 0;
+    int continuumTexH = 0;
     std::vector<float> continuumPackBuf;
     GLuint texSimLight = 0;
     GLuint texSimKinematics = 0;
@@ -1559,6 +1659,7 @@ struct GlShaderPipeline::Impl {
     int simH = 0;
     uint64_t uploadedTick = 0;
     bool hasUploadedOnce = false;
+    bool uploadedContinuumMode = false;
 
     std::vector<uint8_t> statePackBuf;
     std::vector<uint8_t> lightPackBuf;
@@ -1605,6 +1706,8 @@ struct GlShaderPipeline::Impl {
         GLint simLightTex = -1;
         GLint simKinematicsTex = -1;
         GLint matLutTex = -1;
+        GLint continuumTex = -1;
+        GLint continuumEnabled = -1;
         GLint simSize = -1;
         GLint invSimSize = -1;
         GLint shadowsEnabled = -1;
@@ -1645,6 +1748,8 @@ struct GlShaderPipeline::Impl {
         GLint simLightTex = -1;
         GLint simKinematicsTex = -1;
         GLint matLutTex = -1;
+        GLint continuumTex = -1;
+        GLint continuumEnabled = -1;
         GLint simSize = -1;
         GLint invSimSize = -1;
         GLint time = -1;
@@ -1912,6 +2017,8 @@ struct GlShaderPipeline::Impl {
         uComposite.simLightTex = gl.GetUniformLocation(progComposite, "uSimLightTex");
         uComposite.simKinematicsTex = gl.GetUniformLocation(progComposite, "uSimKinematicsTex");
         uComposite.matLutTex = gl.GetUniformLocation(progComposite, "uMatLutTex");
+        uComposite.continuumTex = gl.GetUniformLocation(progComposite, "uContinuumTex");
+        uComposite.continuumEnabled = gl.GetUniformLocation(progComposite, "uContinuumEnabled");
         uComposite.simSize = gl.GetUniformLocation(progComposite, "uSimSize");
         uComposite.invSimSize = gl.GetUniformLocation(progComposite, "uInvSimSize");
         uComposite.time = gl.GetUniformLocation(progComposite, "uTime");
@@ -1942,8 +2049,10 @@ struct GlShaderPipeline::Impl {
         if (W <= 0 || H <= 0) return false;
 
         const uint64_t tick = world.stats().tick;
+        const bool contOn = world.continuumEnabled();
         const bool sizeChanged = (W != simW || H != simH);
-        const bool needUpload = !hasUploadedOnce || sizeChanged || dataDirty || (uploadedTick != tick);
+        const bool needUpload =
+            !hasUploadedOnce || sizeChanged || dataDirty || (uploadedTick != tick) || (uploadedContinuumMode != contOn);
         if (!needUpload) return true;
 
         const uint8_t *matPtr = world.materialData();
@@ -2040,20 +2149,30 @@ struct GlShaderPipeline::Impl {
             glBindTexture(GL_TEXTURE_2D, texSimKinematics);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, kinPackBuf.data());
         }
-        continuumPackBuf.resize(n * 4);
-        for (int y = 0; y < H; ++y) {
-            for (int x = 0; x < W; ++x) {
-                const auto sample = world.fluidVisualAt(x, y);
-                const size_t offset = static_cast<size_t>(y * W + x) * 4;
-                std::copy(sample.begin(), sample.end(), continuumPackBuf.begin() + offset);
+        if (contOn) {
+            continuumPackBuf.resize(n * 4);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    const auto sample = world.fluidVisualAt(x, y);
+                    const size_t offset = static_cast<size_t>(y * W + x) * 4;
+                    std::copy(sample.begin(), sample.end(), continuumPackBuf.begin() + offset);
+                }
             }
-        }
-        if (sizeChanged || texContinuum == 0) {
+            if (texContinuum == 0 || continuumTexW != W || continuumTexH != H) {
+                if (texContinuum) glDeleteTextures(1, &texContinuum);
+                texContinuum = createTexture2D(W, H, GL_RGBA32F, GL_RGBA, GL_FLOAT, GL_LINEAR, continuumPackBuf.data());
+                continuumTexW = (texContinuum != 0) ? W : 0;
+                continuumTexH = (texContinuum != 0) ? H : 0;
+            } else {
+                glBindTexture(GL_TEXTURE_2D, texContinuum);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_FLOAT, continuumPackBuf.data());
+            }
+        } else if (texContinuum == 0 || continuumTexW != 1 || continuumTexH != 1) {
+            static constexpr float kZeroContinuum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             if (texContinuum) glDeleteTextures(1, &texContinuum);
-            texContinuum = createTexture2D(W, H, GL_RGBA32F, GL_RGBA, GL_FLOAT, GL_LINEAR, continuumPackBuf.data());
-        } else {
-            glBindTexture(GL_TEXTURE_2D, texContinuum);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_FLOAT, continuumPackBuf.data());
+            texContinuum = createTexture2D(1, 1, GL_RGBA32F, GL_RGBA, GL_FLOAT, GL_NEAREST, kZeroContinuum);
+            continuumTexW = (texContinuum != 0) ? 1 : 0;
+            continuumTexH = (texContinuum != 0) ? 1 : 0;
         }
         glBindTexture(GL_TEXTURE_2D, 0);
 
@@ -2064,6 +2183,7 @@ struct GlShaderPipeline::Impl {
             return false;
         }
         uploadedTick = tick;
+        uploadedContinuumMode = contOn;
         hasUploadedOnce = true;
         return true;
     }
@@ -2134,7 +2254,10 @@ struct GlShaderPipeline::Impl {
 
         simW = 0;
         simH = 0;
+        continuumTexW = 0;
+        continuumTexH = 0;
         uploadedTick = 0;
+        uploadedContinuumMode = false;
         hasUploadedOnce = false;
         ready = false;
         gl.reset();
@@ -2221,20 +2344,29 @@ bool GlShaderPipeline::saveOutputPPM(const std::string &path) {
     if (!m_impl->ready || !m_impl->fboFinal || SDL_GL_GetCurrentContext() == nullptr) return false;
     ScopedGlState stateGuard(m_impl->gl);
     const int W = m_impl->canvasW, H = m_impl->canvasH;
+    if (W <= 0 || H <= 0) return false;
     std::vector<uint8_t> rgb(static_cast<size_t>(W) * H * 3);
     GLint alignment = 4;
+    GLint packRowLen = 0;
+    GLint prevReadBuf = GL_COLOR_ATTACHMENT0;
     glGetIntegerv(GL_PACK_ALIGNMENT, &alignment);
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &packRowLen);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
     m_impl->gl.BindFramebuffer(GL_FRAMEBUFFER, m_impl->fboFinal);
+    glGetIntegerv(GL_READ_BUFFER, &prevReadBuf);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     glReadPixels(0, 0, W, H, GL_RGB, GL_UNSIGNED_BYTE, rgb.data());
+    glReadBuffer(static_cast<GLenum>(prevReadBuf));
     glPixelStorei(GL_PACK_ALIGNMENT, alignment);
+    glPixelStorei(GL_PACK_ROW_LENGTH, packRowLen);
     if (glGetError() != GL_NO_ERROR) return false;
     std::ofstream out(path, std::ios::binary);
     if (!out) return false;
     out << "P6\n" << W << ' ' << H << "\n255\n";
     for (int y = H - 1; y >= 0; --y)
-        out.write(reinterpret_cast<const char *>(rgb.data() + static_cast<size_t>(y) * W * 3), static_cast<std::streamsize>(W) * 3);
+        out.write(reinterpret_cast<const char *>(rgb.data() + static_cast<size_t>(y) * W * 3),
+                  static_cast<std::streamsize>(W) * 3);
     out.close();
     return static_cast<bool>(out);
 }
@@ -2348,6 +2480,7 @@ bool GlShaderPipeline::render(const SimWorld &world, const GraphicsSettings &set
             bindTexUnit(gl, 4, m_impl->texSimLight);
             bindTexUnit(gl, 5, m_impl->texSimKinematics);
             bindTexUnit(gl, 6, m_impl->texMatLut);
+            bindTexUnit(gl, 7, m_impl->texContinuum);
             gl.Uniform1i(m_impl->uComposite.sceneTex, 0);
             gl.Uniform1i(m_impl->uComposite.refractTex, 1);
             gl.Uniform1i(m_impl->uComposite.shadowTex, 2);
@@ -2355,6 +2488,8 @@ bool GlShaderPipeline::render(const SimWorld &world, const GraphicsSettings &set
             gl.Uniform1i(m_impl->uComposite.simLightTex, 4);
             gl.Uniform1i(m_impl->uComposite.simKinematicsTex, 5);
             gl.Uniform1i(m_impl->uComposite.matLutTex, 6);
+            gl.Uniform1i(m_impl->uComposite.continuumTex, 7);
+            gl.Uniform1i(m_impl->uComposite.continuumEnabled, world.continuumEnabled() ? 1 : 0);
             gl.Uniform2f(m_impl->uComposite.simSize, fSimW, fSimH);
             gl.Uniform2f(m_impl->uComposite.invSimSize, invSimW, invSimH);
             gl.Uniform1f(m_impl->uComposite.time, timeSec);
@@ -2429,11 +2564,12 @@ bool GlShaderPipeline::render(const SimWorld &world, const GraphicsSettings &set
             bindTexUnit(gl, 3, m_impl->texMatLut);
             gl.Uniform1i(m_impl->uToneMap.fluidStateTex, 2);
             gl.Uniform1i(m_impl->uToneMap.fluidMatTex, 3);
-            gl.Uniform2f(m_impl->uToneMap.fluidTexel, 1.0f / world.width(), 1.0f / world.height());
+            gl.Uniform2f(m_impl->uToneMap.fluidTexel, invSimW, invSimH);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         }
     }
 
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
     if (fboFailed) {
         m_impl->releaseAllGlResources();
         return false;

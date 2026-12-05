@@ -1,8 +1,8 @@
 #include "SdlApp.hpp"
 
 #include "AppState.hpp"
-#include "GlShaderPipeline.hpp"
 #include "GlMomentum.hpp"
+#include "GlShaderPipeline.hpp"
 #include "GuiOverlay.hpp"
 
 #ifdef _WIN32
@@ -43,9 +43,11 @@
 namespace sim::app {
 
 struct SdlApp::Impl {
-    Impl(SimWorld &simWorld, ViewMode initialView, PresetId initialPreset) : world(simWorld) {
+    Impl(SimWorld &simWorld, ViewMode initialView, PresetId initialPreset, unsigned requestedThreads)
+        : world(simWorld) {
         state.viewMode = initialView;
         state.currentPreset = initialPreset;
+        state.activeThreads = ThreadPool(requestedThreads).totalThreads();
     }
 
     ~Impl() { shutdown(); }
@@ -67,6 +69,7 @@ struct SdlApp::Impl {
             glPipeline.shutdown();
         }
         state.glShadersAvailable = false;
+        state.gpuMomentumActive = false;
         texWidth = 0;
         texHeight = 0;
 
@@ -122,6 +125,13 @@ struct SdlApp::Impl {
         const uint32_t *pixels = world.framebuffer();
         if (w <= 0 || h <= 0 || !pixels) return;
 
+        GLint prevTex = 0;
+        GLint prevAlign = 4;
+        GLint prevRowLen = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevAlign);
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevRowLen);
+
         if (simTexture == 0) {
             glGenTextures(1, &simTexture);
         }
@@ -140,7 +150,9 @@ struct SdlApp::Impl {
         } else {
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, pixels);
         }
-        glBindTexture(GL_TEXTURE_2D, 0);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlign);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, prevRowLen);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
     }
 
     void updateCursor() {
@@ -257,7 +269,7 @@ struct SdlApp::Impl {
     }
 
     void sampleEyedropper(int simX, int simY) {
-        const MaterialId sampled = world.inspect(simX, simY).material;
+        const MaterialId sampled = resolveEyedropperMaterial(world, simX, simY);
         if (sampled != MaterialId::Air) {
             selectMaterial(sampled);
         }
@@ -688,6 +700,7 @@ struct SdlApp::Impl {
     }
 
     void renderAndPresent() {
+        state.gpuMomentumActive = glMomentum.isReady();
         const bool useGpuShaders = state.glShadersAvailable && state.gfx.shadersEnabled &&
                                    state.viewMode == ViewMode::Physical && glPipeline.isReady();
 
@@ -725,6 +738,7 @@ struct SdlApp::Impl {
             const GLint filter = state.viewMode == ViewMode::Physical ? GL_LINEAR : GL_NEAREST;
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+            glBindTexture(GL_TEXTURE_2D, 0);
             simTextureBottomLeftOrigin = false;
         }
 
@@ -781,8 +795,8 @@ struct SdlApp::Impl {
     double simAccumulatorSec = 0.0;
 };
 
-SdlApp::SdlApp(SimWorld &world, ViewMode initialView, PresetId initialPreset)
-    : m_impl(std::make_unique<Impl>(world, initialView, initialPreset)) {}
+SdlApp::SdlApp(SimWorld &world, ViewMode initialView, PresetId initialPreset, unsigned requestedThreads)
+    : m_impl(std::make_unique<Impl>(world, initialView, initialPreset, requestedThreads)) {}
 
 SdlApp::~SdlApp() = default;
 
@@ -803,11 +817,11 @@ bool SdlApp::create(int windowWidth, int windowHeight, bool gpuMomentum, bool hi
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 
+    // Create hidden first so sizing/centering settles before the window is revealed.
     constexpr SDL_WindowFlags kWindowFlags =
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
     m_impl->window =
-        SDL_CreateWindow("Simulatore Fisico 2D Per-Pixel (C++20)", windowWidth, windowHeight,
-                         kWindowFlags | (hidden ? SDL_WINDOW_HIDDEN : 0));
+        SDL_CreateWindow("Simulatore Fisico 2D Per-Pixel (C++20)", windowWidth, windowHeight, kWindowFlags);
     if (!m_impl->window) {
         std::cerr << "SDL_CreateWindow fallito: " << SDL_GetError() << '\n';
         m_impl->shutdown();
@@ -897,6 +911,7 @@ bool SdlApp::create(int windowWidth, int windowHeight, bool gpuMomentum, bool hi
             return impl->glMomentum.advance(u, v, nu, solid, dt, closed);
         });
     }
+    m_impl->state.gpuMomentumActive = gpuMomentumActive();
     std::cerr << "Moto liquidi: " << (gpuMomentumActive() ? "GPU (verifica numerica superata)" : "CPU") << '\n';
     const auto *renderer = glGetString(GL_RENDERER);
     const auto *version = glGetString(GL_VERSION);
@@ -904,18 +919,40 @@ bool SdlApp::create(int windowWidth, int windowHeight, bool gpuMomentum, bool hi
               << " | Dispositivo: " << (renderer ? reinterpret_cast<const char *>(renderer) : "sconosciuto")
               << " | OpenGL: " << (version ? reinterpret_cast<const char *>(version) : "sconosciuto") << '\n';
     m_impl->startTime = std::chrono::steady_clock::now();
+    if (m_impl->state.glShadersAvailable) {
+        // Pre-compute the real canvas rectangle before the first GL pipeline render
+        // so frame 1 allocates FBOs at the final window canvas resolution directly.
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+        const GuiFrameOutput preOut = m_impl->overlay.renderFrame(m_impl->world, m_impl->state, 0, false);
+        ImGui::EndFrame();
+        m_impl->state.canvasDrawRect = preOut.canvasDrawRect;
+    }
     m_impl->markSimDirty();
     m_impl->renderAndPresent();
     return true;
 }
 
-bool SdlApp::gpuMomentumActive() const noexcept { return m_impl->glMomentum.isReady(); }
+bool SdlApp::gpuMomentumActive() const noexcept {
+    return m_impl->glMomentum.isReady();
+}
 
 bool SdlApp::saveGpuPPM(const std::string &path) {
     if (!m_impl->state.glShadersAvailable || !m_impl->glPipeline.isReady()) return false;
+    const ViewMode prevView = m_impl->state.viewMode;
+    const bool prevShaders = m_impl->state.gfx.shadersEnabled;
+    m_impl->state.viewMode = ViewMode::Physical;
+    m_impl->state.gfx.shadersEnabled = true;
     m_impl->markSimDirty();
     m_impl->renderAndPresent();
-    return m_impl->glPipeline.saveOutputPPM(path);
+    const bool ok = m_impl->glPipeline.saveOutputPPM(path);
+    m_impl->state.viewMode = prevView;
+    m_impl->state.gfx.shadersEnabled = prevShaders;
+    if (prevView != ViewMode::Physical || !prevShaders) {
+        m_impl->markSimDirty();
+    }
+    return ok;
 }
 
 int SdlApp::run() {

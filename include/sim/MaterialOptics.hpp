@@ -9,7 +9,8 @@ namespace sim {
 
 struct MaterialOptics {
     MaterialId id;
-    float ior;              // Index of refraction (1.00 = air/opaque, 1.31 Ice, 1.33 Water, 1.52 Glass)
+    float
+        ior; // Index of refraction (1.0003 Air, 1.31 Ice, 1.333 Water, 1.34 SaltWater, 1.38 Acid, 1.47 Oil, 1.52 Glass)
     float sigmaR;           // Beer-Lambert red absorption coefficient per simulation pixel
     float sigmaG;           // Beer-Lambert green absorption coefficient per simulation pixel
     float sigmaB;           // Beer-Lambert blue absorption coefficient per simulation pixel
@@ -25,19 +26,19 @@ struct MaterialOptics {
 // clang-format off
 inline constexpr std::array<MaterialOptics, kMaterialCount> kMaterialOpticsTable = {{
     // id,                   ior,    sigmaR, sigmaG, sigmaB, shadow, transl, rough, metal,  spec,   refract, detail
-    {MaterialId::Air,         1.000f, 0.000f, 0.000f, 0.000f, 0.00f, 1.00f, 1.00f, 0.00f, 0.00f, 0.00f, 1.00f},
+    {MaterialId::Air,         1.0003f, 0.000f, 0.000f, 0.000f, 0.00f, 1.00f, 1.00f, 0.00f, 0.00f, 0.00f, 1.00f},
     {MaterialId::Bedrock,     1.000f, 2.000f, 2.000f, 2.000f, 1.00f, 0.00f, 0.72f, 0.20f, 0.28f, 0.00f, 1.00f},
     {MaterialId::Stone,       1.000f, 2.000f, 2.000f, 2.000f, 0.98f, 0.00f, 0.88f, 0.04f, 0.14f, 0.00f, 1.00f},
     {MaterialId::Sand,        1.000f, 1.600f, 1.600f, 1.600f, 0.85f, 0.00f, 0.92f, 0.00f, 0.10f, 0.00f, 1.25f},
     {MaterialId::Water,       1.333f, 0.135f, 0.042f, 0.016f, 0.06f, 0.95f, 0.08f, 0.00f, 1.25f, 0.85f, 1.00f},
-    {MaterialId::SaltWater,   1.345f, 0.115f, 0.036f, 0.018f, 0.07f, 0.92f, 0.10f, 0.00f, 1.20f, 0.88f, 1.10f},
+    {MaterialId::SaltWater,   1.340f, 0.115f, 0.036f, 0.018f, 0.07f, 0.92f, 0.10f, 0.00f, 1.20f, 0.88f, 1.10f},
     {MaterialId::Salt,        1.540f, 0.800f, 0.800f, 0.800f, 0.72f, 0.12f, 0.52f, 0.00f, 0.55f, 0.08f, 1.40f},
     {MaterialId::Ice,         1.310f, 0.048f, 0.018f, 0.008f, 0.12f, 0.82f, 0.18f, 0.00f, 1.15f, 0.72f, 1.00f},
     {MaterialId::Snow,        1.150f, 0.420f, 0.360f, 0.300f, 0.48f, 0.22f, 0.86f, 0.00f, 0.45f, 0.05f, 1.35f},
     {MaterialId::Wood,        1.000f, 2.000f, 2.000f, 2.000f, 0.95f, 0.00f, 0.82f, 0.00f, 0.12f, 0.00f, 1.00f},
     {MaterialId::Plant,       1.000f, 1.200f, 0.900f, 1.300f, 0.68f, 0.12f, 0.76f, 0.00f, 0.18f, 0.00f, 1.15f},
     {MaterialId::Oil,         1.470f, 0.170f, 0.230f, 0.340f, 0.28f, 0.58f, 0.12f, 0.00f, 1.10f, 0.65f, 0.90f},
-    {MaterialId::Acid,        1.360f, 0.085f, 0.018f, 0.145f, 0.10f, 0.88f, 0.14f, 0.00f, 1.05f, 0.78f, 1.20f},
+    {MaterialId::Acid,        1.380f, 0.085f, 0.018f, 0.145f, 0.10f, 0.88f, 0.14f, 0.00f, 1.05f, 0.78f, 1.20f},
     {MaterialId::Metal,       1.000f, 2.000f, 2.000f, 2.000f, 1.00f, 0.00f, 0.24f, 0.92f, 1.45f, 0.00f, 1.00f},
     {MaterialId::MoltenMetal, 1.000f, 1.600f, 1.800f, 2.000f, 0.65f, 0.00f, 0.28f, 0.85f, 0.95f, 0.15f, 1.00f},
     {MaterialId::Glass,       1.520f, 0.014f, 0.006f, 0.005f, 0.04f, 0.96f, 0.06f, 0.00f, 1.55f, 0.98f, 1.00f},

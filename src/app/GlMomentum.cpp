@@ -233,15 +233,21 @@ bool GlMomentum::initialize(int width, int height) {
     s.context = SDL_GL_GetCurrentContext();
     if (!s.context || width < 1 || height < 1 || !s.gl.loadAll()) return false;
     StateGuard state(s.gl);
+    while (glGetError() != GL_NO_ERROR) {
+    }
     GLint maximum = 0;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maximum);
-    if (width >= maximum || height >= maximum) return false;
+    if (width >= maximum || height >= maximum) {
+        shutdown();
+        return false;
+    }
     const char *fragment[] = {fragmentHeader, fragmentAdvection};
     const GLuint vertex = s.compile(GL_VERTEX_SHADER, &vertexSource, 1);
     const GLuint frag = s.compile(GL_FRAGMENT_SHADER, fragment, 2);
     if (!vertex || !frag) {
         if (vertex) s.gl.DeleteShader(vertex);
         if (frag) s.gl.DeleteShader(frag);
+        shutdown();
         return false;
     }
     s.program = s.gl.CreateProgram();
@@ -256,6 +262,7 @@ bool GlMomentum::initialize(int width, int height) {
         char log[4096]{};
         s.gl.GetProgramInfoLog(s.program, sizeof(log), nullptr, log);
         std::cerr << log << '\n';
+        shutdown();
         return false;
     }
     s.width = width;
@@ -279,7 +286,10 @@ bool GlMomentum::initialize(int width, int height) {
     s.gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.texture[1], 0);
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
-    if (s.gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return false;
+    if (s.gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        shutdown();
+        return false;
+    }
     s.gl.UseProgram(s.program);
     s.gl.Uniform1i(s.gl.GetUniformLocation(s.program, "stateTex"), 0);
     s.gl.Uniform1i(s.gl.GetUniformLocation(s.program, "rhsTex"), 1);
@@ -290,7 +300,11 @@ bool GlMomentum::initialize(int width, int height) {
     s.dtLocation = s.gl.GetUniformLocation(s.program, "stepDt");
     s.closedLocation = s.gl.GetUniformLocation(s.program, "closedBoundary");
     s.ready = glGetError() == GL_NO_ERROR;
-    if (s.ready) {
+    if (!s.ready) {
+        shutdown();
+        return false;
+    }
+    {
         // Verify this driver before connecting it to the live world. The
         // probe has walls, spatially varying viscosity and both face fields.
         sim::ThreadPool pool(4);
@@ -308,7 +322,10 @@ bool GlMomentum::initialize(int width, int height) {
             }
         auto cpuU = u, cpuV = v;
         reference.advance(cpuU, cpuV, nu, solid, 1.0f, true);
-        if (!advance(u, v, nu, solid, 1.0f, true)) return false;
+        if (!advance(u, v, nu, solid, 1.0f, true)) {
+            shutdown();
+            return false;
+        }
         float maximumError = 0.0f;
         for (size_t i = 0; i < u.size(); ++i)
             maximumError = std::max(maximumError, std::abs(u[i] - cpuU[i]));
@@ -316,7 +333,8 @@ bool GlMomentum::initialize(int width, int height) {
             maximumError = std::max(maximumError, std::abs(v[i] - cpuV[i]));
         if (maximumError > 5e-5f) {
             std::cerr << "Verifica moto GPU fallita: errore=" << maximumError << "; uso CPU.\n";
-            s.ready = false;
+            shutdown();
+            return false;
         }
     }
     return s.ready;
@@ -331,6 +349,8 @@ bool GlMomentum::advance(std::span<float> u, std::span<float> v, std::span<const
         solid.size() != viscosity.size())
         return false;
     StateGuard state(s.gl);
+    while (glGetError() != GL_NO_ERROR) {
+    }
     for (int y = 0; y <= H; ++y)
         for (int x = 0; x <= W; ++x) {
             const size_t i = static_cast<size_t>(y * stride + x) * 4;
@@ -375,7 +395,7 @@ bool GlMomentum::advance(std::span<float> u, std::span<float> v, std::span<const
     if (glGetError() != GL_NO_ERROR || std::any_of(s.download.begin(), s.download.end(), [](float value) {
             return !std::isfinite(value) || std::abs(value) > 12.001f;
         })) {
-        s.ready = false;
+        shutdown();
         std::cerr << "Moto GPU disattivato dopo errore; fallback CPU.\n";
         return false;
     }
@@ -405,7 +425,7 @@ int validateGpuMomentum(bool integratedWorlds) {
     } else
         try {
             std::cout << "GPU momentum device: " << reinterpret_cast<const char *>(glGetString(GL_RENDERER)) << '\n';
-            sim::ThreadPool pool(8);
+            sim::ThreadPool pool(0);
             if (!integratedWorlds)
                 for (auto size : {std::pair{64, 48}, std::pair{480, 270}}) {
                     const int W = size.first, H = size.second;

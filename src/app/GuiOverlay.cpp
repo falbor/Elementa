@@ -1,5 +1,6 @@
 #include "GuiOverlay.hpp"
 
+#include "sim/ContinuumTransport.hpp"
 #include "sim/Material.hpp"
 
 #include <imgui.h>
@@ -139,23 +140,34 @@ std::string activeToolSummary(const AppState &state) {
 }
 
 std::string activeToolDetails(const AppState &state) {
-    char buf[160]{};
+    char buf[224]{};
     if (state.toolMode == ToolMode::Material) {
         const auto &props = getMaterial(state.paintMat);
+        // MaterialProps::density is relative density (g/cm^3, Water=1.0 -> 1000 kg/m^3).
+        const double rhoKgM3 = static_cast<double>(props.density) * 1000.0;
+        char rhoBuf[32]{};
+        if (rhoKgM3 < 10.0) {
+            std::snprintf(rhoBuf, sizeof(rhoBuf), "%.2f kg/m3", rhoKgM3);
+        } else {
+            std::snprintf(rhoBuf, sizeof(rhoBuf), "%.0f kg/m3", rhoKgM3);
+        }
         if (props.electricalConductivity > 0.2f) {
-            std::snprintf(buf, sizeof(buf), "Dens %.2f | Cond.El %.0f%% | r=%d px", static_cast<double>(props.density),
+            std::snprintf(buf, sizeof(buf), "%s | Cond.El %.0f%% | r=%d px", rhoBuf,
                           static_cast<double>(props.electricalConductivity * 100.0f), state.brushRadius);
         } else if (props.ignitionTempK > 0.0f) {
-            std::snprintf(buf, sizeof(buf), "Dens %.2f | Igniz %.0f C | r=%d px", static_cast<double>(props.density),
-                          static_cast<double>(props.ignitionTempK - kKelvinZeroC), state.brushRadius);
+            std::snprintf(buf, sizeof(buf), "%s | Igniz %.0f C (%.0f K) | r=%d px", rhoBuf,
+                          static_cast<double>(props.ignitionTempK - kKelvinZeroC),
+                          static_cast<double>(props.ignitionTempK), state.brushRadius);
         } else if (props.meltTempK > 0.0f) {
-            std::snprintf(buf, sizeof(buf), "Dens %.2f | Fonde %.0f C | r=%d px", static_cast<double>(props.density),
-                          static_cast<double>(props.meltTempK - kKelvinZeroC), state.brushRadius);
+            std::snprintf(buf, sizeof(buf), "%s | Fonde %.0f C (%.0f K) | r=%d px", rhoBuf,
+                          static_cast<double>(props.meltTempK - kKelvinZeroC), static_cast<double>(props.meltTempK),
+                          state.brushRadius);
         } else if (props.boilTempK > 0.0f) {
-            std::snprintf(buf, sizeof(buf), "Dens %.2f | Bolle %.0f C | r=%d px", static_cast<double>(props.density),
-                          static_cast<double>(props.boilTempK - kKelvinZeroC), state.brushRadius);
+            std::snprintf(buf, sizeof(buf), "%s | Bolle %.0f C (%.0f K) | r=%d px", rhoBuf,
+                          static_cast<double>(props.boilTempK - kKelvinZeroC), static_cast<double>(props.boilTempK),
+                          state.brushRadius);
         } else {
-            std::snprintf(buf, sizeof(buf), "Dens %.2f | Cond.T %.2f | r=%d px", static_cast<double>(props.density),
+            std::snprintf(buf, sizeof(buf), "%s | Cond.T %.2f | r=%d px", rhoBuf,
                           static_cast<double>(props.thermalConductivity), state.brushRadius);
         }
         return buf;
@@ -1041,7 +1053,7 @@ GuiFrameOutput GuiOverlay::renderFrame(const SimWorld &world, const AppState &st
             line1Right = pillMin.x - sc(10.0f);
         }
 
-        char line1[360]{};
+        char line1[420]{};
         if (state.lineDrawing && state.lineStartSimX >= 0 && state.lineStartSimY >= 0 && state.lineEndSimX >= 0 &&
             state.lineEndSimY >= 0) {
             const double dx = static_cast<double>(state.lineEndSimX - state.lineStartSimX);
@@ -1058,13 +1070,80 @@ GuiFrameOutput GuiOverlay::renderFrame(const SimWorld &world, const AppState &st
             const PixelInfo px = world.inspect(state.hoverSimX, state.hoverSimY);
             const auto &props = getMaterial(px.material);
             const float tempC = px.tempK - kKelvinZeroC;
+            std::string matDesc(props.nameIt);
+            const char *phaseLabel = phaseNameIt(props.phase);
+            double rhoKgM3 = static_cast<double>(props.density) * 1000.0;
+
+            if (world.continuumEnabled() &&
+                (px.material == MaterialId::Air || ContinuumTransport::isSpecies(px.material))) {
+                MaterialId top1 = MaterialId::Air, top2 = MaterialId::Air;
+                float amt1 = 0.0f, amt2 = 0.0f;
+                float totalSpecies = 0.0f;
+                double mixRho = 0.0;
+                int speciesCount = 0;
+                for (const auto &m : getAllMaterials()) {
+                    if (!ContinuumTransport::isSpecies(m.id)) continue;
+                    const float q = world.fluidAmountAt(m.id, px.x, px.y);
+                    if (q > 0.001f) {
+                        totalSpecies += q;
+                        mixRho += static_cast<double>(q) * static_cast<double>(m.density) * 1000.0;
+                    }
+                    if (q > 0.005f) {
+                        ++speciesCount;
+                        if (q > amt1) {
+                            amt2 = amt1;
+                            top2 = top1;
+                            amt1 = q;
+                            top1 = m.id;
+                        } else if (q > amt2) {
+                            amt2 = q;
+                            top2 = m.id;
+                        }
+                    }
+                }
+                if (totalSpecies > 0.001f) {
+                    const double airFrac = std::max(0.0, 1.0 - static_cast<double>(totalSpecies));
+                    rhoKgM3 = mixRho + airFrac * static_cast<double>(getMaterial(MaterialId::Air).density) * 1000.0;
+                }
+                if (amt1 > 0.005f && (speciesCount > 1 || amt1 < 0.995f || px.material == MaterialId::Air)) {
+                    phaseLabel = phaseNameIt(getMaterial(top1).phase);
+                    char mixBuf[112]{};
+                    if (amt2 > 0.01f) {
+                        if (speciesCount > 2) {
+                            std::snprintf(mixBuf, sizeof(mixBuf), "%.*s %.0f%%+%.*s %.0f%% (+%d)",
+                                          static_cast<int>(getMaterial(top1).shortLabel.size()),
+                                          getMaterial(top1).shortLabel.data(), static_cast<double>(amt1 * 100.0f),
+                                          static_cast<int>(getMaterial(top2).shortLabel.size()),
+                                          getMaterial(top2).shortLabel.data(), static_cast<double>(amt2 * 100.0f),
+                                          speciesCount - 2);
+                        } else {
+                            std::snprintf(mixBuf, sizeof(mixBuf), "%.*s %.0f%%+%.*s %.0f%%",
+                                          static_cast<int>(getMaterial(top1).shortLabel.size()),
+                                          getMaterial(top1).shortLabel.data(), static_cast<double>(amt1 * 100.0f),
+                                          static_cast<int>(getMaterial(top2).shortLabel.size()),
+                                          getMaterial(top2).shortLabel.data(), static_cast<double>(amt2 * 100.0f));
+                        }
+                    } else {
+                        std::snprintf(mixBuf, sizeof(mixBuf), "%.*s %.0f%%",
+                                      static_cast<int>(getMaterial(top1).nameIt.size()),
+                                      getMaterial(top1).nameIt.data(), static_cast<double>(amt1 * 100.0f));
+                    }
+                    matDesc = mixBuf;
+                }
+            }
+            char rhoBuf[32]{};
+            if (rhoKgM3 < 10.0) {
+                std::snprintf(rhoBuf, sizeof(rhoBuf), "%.2f kg/m3", rhoKgM3);
+            } else {
+                std::snprintf(rhoBuf, sizeof(rhoBuf), "%.0f kg/m3", rhoKgM3);
+            }
             std::snprintf(line1, sizeof(line1),
-                          "Pixel (%d,%d) | %.*s [%s] | T: %.1f C (%.0f K) | P: %+.2f | Vp: (%.2f, %.2f) | Va: (%.2f, "
-                          "%.2f) | Q: %.2fV",
-                          px.x, px.y, static_cast<int>(props.nameIt.size()), props.nameIt.data(),
-                          phaseNameIt(props.phase), static_cast<double>(tempC), static_cast<double>(px.tempK),
-                          static_cast<double>(px.pressure), static_cast<double>(px.vx), static_cast<double>(px.vy),
-                          static_cast<double>(px.airVx), static_cast<double>(px.airVy), static_cast<double>(px.charge));
+                          "Pixel (%d,%d) | %s [%s] | %s | T: %.1f C (%.0f K) | P: %+.2f | Vp: (%.2f, %.2f) Va: (%.2f, "
+                          "%.2f) px/tick | El: %+.2f V",
+                          px.x, px.y, matDesc.c_str(), phaseLabel, rhoBuf, static_cast<double>(tempC),
+                          static_cast<double>(px.tempK), static_cast<double>(px.pressure), static_cast<double>(px.vx),
+                          static_cast<double>(px.vy), static_cast<double>(px.airVx), static_cast<double>(px.airVy),
+                          static_cast<double>(px.charge));
         } else {
             const std::string summary = activeToolSummary(state);
             std::snprintf(line1, sizeof(line1),
@@ -1079,13 +1158,23 @@ GuiFrameOutput GuiOverlay::renderFrame(const SimWorld &world, const AppState &st
 
         const auto &st = world.stats();
         const std::string activeStr = activeToolSummary(state);
-        char line2[360]{};
+        const bool glActive = state.glShadersAvailable && state.gfx.shadersEnabled;
+        char modeBuf[96]{};
+        if (world.continuumEnabled()) {
+            std::snprintf(modeBuf, sizeof(modeBuf), "Cont P:%s div=%.1e", st.continuumPressureConverged ? "OK" : "NO!",
+                          st.continuumDivergence);
+        } else {
+            std::snprintf(modeBuf, sizeof(modeBuf), "Part %u/%d", static_cast<unsigned int>(st.activeParticles),
+                          world.pixelCount());
+        }
+        char line2[480]{};
         std::snprintf(line2, sizeof(line2),
-                      "FPS: %.1f | Step: %.2f ms (Flu %.2f | Ter %.2f | Reaz %.2f | Part %.2f | Luce %.2f) | Attivi: "
-                      "%u/%d | Tick: %llu | [%s | r=%d]",
+                      "FPS: %.1f | Step: %.2f ms (Flu %.2f | Ter %.2f | Reaz %.2f | Part %.2f | Luce %.2f) | Tmax: "
+                      "%.0fK | Thr: %u | GPU: Moto %s/GL3 %s | %s | Tick: %llu | [%s | r=%d]",
                       state.fps, st.totalStepMs, st.fluidMs, st.thermoMs, st.reactionMs, st.particleMs, st.lightMs,
-                      static_cast<unsigned int>(st.activeParticles), world.pixelCount(),
-                      static_cast<unsigned long long>(st.tick), activeStr.c_str(), state.brushRadius);
+                      static_cast<double>(st.maxTempK), state.activeThreads, state.gpuMomentumActive ? "ON" : "OFF",
+                      glActive ? "ON" : "OFF", modeBuf, static_cast<unsigned long long>(st.tick), activeStr.c_str(),
+                      state.brushRadius);
 
         const float line2Top = statusTop + sc(25.0f);
         const float line2Bot = statusTop + actualStatusH - sc(3.0f);

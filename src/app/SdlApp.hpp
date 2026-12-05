@@ -9,7 +9,7 @@ namespace sim::app {
 class SdlApp {
 public:
     explicit SdlApp(SimWorld &world, ViewMode initialView = ViewMode::Physical,
-                    PresetId initialPreset = PresetId::Laboratory);
+                    PresetId initialPreset = PresetId::Laboratory, unsigned requestedThreads = 0);
     ~SdlApp();
 
     SdlApp(const SdlApp &) = delete;

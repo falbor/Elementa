@@ -69,6 +69,8 @@ struct AppState {
 
     GraphicsSettings gfx{};
     bool glShadersAvailable = false;
+    bool gpuMomentumActive = false;
+    unsigned activeThreads = 1;
 
     UiRect canvasDrawRect{};
     int hoverSimX = -1;
@@ -164,6 +166,25 @@ inline void simToScreenCenter(const UiRect &rect, int worldW, int worldH, int si
     const float hh = static_cast<float>(std::max(1, worldH));
     outX = rect.left + (static_cast<float>(simX) + 0.5f) * (cw / ww);
     outY = rect.top + (static_cast<float>(simY) + 0.5f) * (ch / hh);
+}
+
+inline MaterialId resolveEyedropperMaterial(const SimWorld &world, int simX, int simY) {
+    if (!world.inBounds(simX, simY)) return MaterialId::Air;
+    const MaterialId proxy = world.inspect(simX, simY).material;
+    if (world.continuumEnabled() && (proxy == MaterialId::Air || ContinuumTransport::isSpecies(proxy))) {
+        MaterialId best = MaterialId::Air;
+        float bestAmt = 1e-4f;
+        for (const auto &m : getAllMaterials()) {
+            if (!ContinuumTransport::isSpecies(m.id)) continue;
+            const float q = world.fluidAmountAt(m.id, simX, simY);
+            if (q > bestAmt) {
+                bestAmt = q;
+                best = m.id;
+            }
+        }
+        if (best != MaterialId::Air) return best;
+    }
+    return proxy;
 }
 
 } // namespace sim::app
