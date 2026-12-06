@@ -24,6 +24,7 @@ jobs:
   prepare:
     name: Prepare Release Metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     outputs:
       version: ${{ steps.meta.outputs.version }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
@@ -33,7 +34,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Compute release version and tag
         id: meta
@@ -66,10 +67,11 @@ jobs:
     name: Stable Windows x64 (MinGW Static)
     needs: prepare
     runs-on: windows-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup MSYS2 UCRT64 toolchain
         uses: msys2/setup-msys2@v2
@@ -87,6 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           cmake -B build/stable-mingw -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DELEMENTA_WARNINGS_AS_ERRORS=ON
@@ -104,7 +107,7 @@ jobs:
           Compress-Archive -Path dist/windows-mingw/* -DestinationPath "packages/Elementa-$env:VERSION-windows-x64-mingw-static.zip" -Force
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stable-windows-mingw
           path: packages/*.zip
@@ -114,10 +117,11 @@ jobs:
     name: Stable Windows x64 (MSVC)
     needs: prepare
     runs-on: windows-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup MSVC developer environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -135,16 +139,17 @@ jobs:
           Compress-Archive -Path dist/windows-msvc/* -DestinationPath "packages/Elementa-$env:VERSION-windows-x64-msvc.zip" -Force
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stable-windows-msvc
           path: packages/*.zip
           retention-days: 90
 
   build-unix:
-    name: Stable ${{ matrix.os_label }} (Headless)
+    name: Stable ${{ matrix.os_label }} (GUI + CLI)
     needs: prepare
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -160,15 +165,18 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Ensure Ninja on Linux
+      - name: Ensure build tools and SDL3/OpenGL dependencies on Linux
         if: runner.os == 'Linux'
         run: |
-          if ! command -v ninja >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y ninja-build
-          fi
+          sudo apt-get update
+          sudo apt-get install -y \
+            ninja-build g++ pkg-config \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libxkbcommon-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libwayland-dev libdecor-0-dev libdbus-1-dev
 
       - name: Ensure Ninja on macOS
         if: runner.os == 'macOS'
@@ -187,10 +195,10 @@ jobs:
           ./build/${{ matrix.preset }}/pixel_sim --benchmark 30
           cmake --install "build/${{ matrix.preset }}" --prefix "dist/${{ matrix.pkg_os }}"
           mkdir -p packages
-          tar -C "dist/${{ matrix.pkg_os }}" -czf "packages/Elementa-${VERSION}-${{ matrix.pkg_os }}-headless.tar.gz" .
+          tar -C "dist/${{ matrix.pkg_os }}" -czf "packages/Elementa-${VERSION}-${{ matrix.pkg_os }}.tar.gz" .
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stable-${{ matrix.pkg_os }}
           path: packages/*.tar.gz
@@ -200,17 +208,21 @@ jobs:
     name: Stable Verification (Linux ASan + UBSan)
     needs: prepare
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Ensure Clang and Ninja
+      - name: Ensure Clang, Ninja and SDL3/OpenGL dependencies
         run: |
-          if ! command -v ninja >/dev/null 2>&1 || ! command -v clang++ >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y ninja-build clang
-          fi
+          sudo apt-get update
+          sudo apt-get install -y \
+            ninja-build clang pkg-config \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libxkbcommon-dev libgl1-mesa-dev libegl1-mesa-dev \
+            libwayland-dev libdecor-0-dev libdbus-1-dev
 
       - name: Run unit tests under ASan + UBSan
         env:
@@ -225,10 +237,11 @@ jobs:
     name: Publish Stable GitHub Release
     needs: [prepare, build-windows-mingw, build-windows-msvc, build-unix, verify-sanitizers]
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Download release packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-files
           merge-multiple: true
@@ -249,14 +262,15 @@ jobs:
           ### Included Packages
           - \`Elementa-${VERSION}-windows-x64-mingw-static.zip\`: Standalone Windows x64 GUI + CLI executable (static LLVM-MinGW Clang)
           - \`Elementa-${VERSION}-windows-x64-msvc.zip\`: Windows x64 GUI + CLI executable (MSVC)
-          - \`Elementa-${VERSION}-linux-x64-headless.tar.gz\`: Linux x64 headless CLI + unit tests
-          - \`Elementa-${VERSION}-macos-arm64-headless.tar.gz\`: macOS arm64 headless CLI + unit tests
+          - \`Elementa-${VERSION}-linux-x64.tar.gz\`: Linux x64 GUI + CLI + unit tests
+          - \`Elementa-${VERSION}-macos-arm64.tar.gz\`: macOS arm64 GUI + CLI + unit tests
 
           ### SHA-256 Checksums
           \`\`\`text
           $(cat SHA256SUMS.txt)
           \`\`\`
           EOF
+          cat ../release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish GitHub Release
         env:
@@ -269,17 +283,19 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${IS_ROLLING}" = "true" ]; then
-            gh release delete "${RELEASE_TAG}" --yes >/dev/null 2>&1 || true
+            gh release delete "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" --yes >/dev/null 2>&1 || true
             gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" >/dev/null 2>&1 || true
           fi
           if [ "${REF_TYPE}" = "tag" ]; then
             gh release create "${RELEASE_TAG}" release-files/* \
+              -R "${GITHUB_REPOSITORY}" \
               --verify-tag \
               --latest \
               --title "Elementa ${VERSION}" \
               --notes-file release-notes.md
           else
             gh release create "${RELEASE_TAG}" release-files/* \
+              -R "${GITHUB_REPOSITORY}" \
               --target "${TARGET_SHA}" \
               --latest \
               --title "Elementa ${VERSION}" \
